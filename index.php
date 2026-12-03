@@ -467,7 +467,7 @@ session_set_cookie_params([
   'lifetime' => SESSION_LIFETIME,
   'path' => '/',
   'httponly' => true,
-  'samesite' => 'Strict',
+  'samesite' => 'Lax',
   'secure' => $isHttps,
 ]);
 session_start();
@@ -6963,6 +6963,37 @@ $isGuestRequest = isset($_GET['guest']);
       }]
     ];
 
+    const _quillInstances = new WeakMap();
+
+    // A pasted URL over selected text becomes a link on that text instead of
+    // replacing it. The listener runs in the capture phase so it wins over
+    // Quill's own paste handler.
+    function _normalizePastedUrl(text) {
+      if (!text || /\s/.test(text)) return null;
+      if (/^https?:\/\/\S+$/i.test(text)) return text;
+      if (/^mailto:\S+$/i.test(text)) return text;
+      if (/^www\.\S+$/i.test(text)) return 'https://' + text;
+      if (/^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/?#]\S*)?$/i.test(text)) return 'https://' + text;
+      return null;
+    }
+
+    document.addEventListener('paste', e => {
+      const target = e.target;
+      if (!(target instanceof Element)) return;
+      const root = target.closest('.ql-editor');
+      const quill = root ? _quillInstances.get(root) : null;
+      if (!quill) return;
+      const range = quill.getSelection();
+      if (!range || range.length === 0) return;
+      const text = (e.clipboardData?.getData('text/plain') || '').trim();
+      const url = _normalizePastedUrl(text);
+      if (!url) return;
+      e.preventDefault();
+      e.stopPropagation();
+      quill.formatText(range.index, range.length, 'link', url, Quill.sources.USER);
+      quill.setSelection(range.index + range.length, 0, Quill.sources.SILENT);
+    }, true);
+
     function _initQuill(selector, opts = {}) {
       const quill = new Quill(selector, {
         theme: 'snow',
@@ -6972,6 +7003,7 @@ $isGuestRequest = isset($_GET['guest']);
           markdownShortcuts: true
         }
       });
+      _quillInstances.set(quill.root, quill);
       const toolbar = quill.container.parentNode.querySelector('.ql-toolbar');
       if (toolbar) {
         toolbar.setAttribute('tabindex', '-1');
@@ -8083,21 +8115,31 @@ $isGuestRequest = isset($_GET['guest']);
           this._creatingCard = true;
           const $btn = $('#modal-footer .btn-primary');
           $btn.prop('disabled', true).text('Adding...');
-          this.api('create_card', {
-            column_id: columnId,
-            title,
-            description,
-            at_top: atTop
-          }, 'POST').done(res => {
-            const cardId = res.id;
-            this.closeModal();
-            this.refreshBoard(() => this.openCard(cardId));
-          }).fail(xhr => {
-            this.toast(xhr.responseJSON?.error || 'Failed to create card');
-          }).always(() => {
-            this._creatingCard = false;
-            $btn.prop('disabled', false).text('Add Card');
-          });
+          const submit = () => {
+            this.api('create_card', {
+              column_id: columnId,
+              title,
+              description,
+              at_top: atTop
+            }, 'POST').done(res => {
+              const cardId = res.id;
+              this.closeModal();
+              this.refreshBoard(() => this.openCard(cardId));
+            }).fail(xhr => {
+              this.toast(xhr.responseJSON?.error || 'Failed to create card');
+            }).always(() => {
+              this._creatingCard = false;
+              $btn.prop('disabled', false).text('Add Card');
+            });
+          };
+          // Some mobile browsers cancel a request that starts while the
+          // keyboard is closing. Dismiss it first, then submit on the next tick.
+          if (event && event.type === 'touchstart') {
+            $('#new-card-title').blur();
+            setTimeout(submit, 250);
+          } else {
+            submit();
+          }
         },
 
         openCard(cardId) {
@@ -8624,6 +8666,7 @@ $isGuestRequest = isset($_GET['guest']);
         // ATTACHMENTS
         uploadFiles(cardId, files) {
           if (!files.length) return;
+          const total = files.length;
           const failed = [];
           const uploads = Array.from(files).map(file => {
             const fd = new FormData();
@@ -8636,7 +8679,7 @@ $isGuestRequest = isset($_GET['guest']);
           $.when(...uploads).always(() => {
             $('#file-upload').val('');
             if (failed.length) this.toast(failed.join(' · '));
-            if (failed.length < files.length) this.refreshBoard(() => this.openCard(cardId));
+            if (failed.length < total) this.refreshBoard(() => this.openCard(cardId));
           });
         },
 

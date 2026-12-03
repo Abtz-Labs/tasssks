@@ -1241,7 +1241,7 @@ assert_true(stripos($headResponse, "object-src 'none'") !== false, 'CSP blocks p
 assert_true(stripos($headResponse, "frame-ancestors 'none'") !== false, 'CSP blocks framing');
 assert_true(stripos($headResponse, 'X-Powered-By') === false, 'X-Powered-By header removed');
 assert_true(stripos($headResponse, 'HttpOnly') !== false, 'Session cookie has HttpOnly flag');
-assert_true(stripos($headResponse, 'SameSite=Strict') !== false, 'Session cookie has SameSite flag');
+assert_true(stripos($headResponse, 'SameSite=Lax') !== false, 'Session cookie allows top-level mobile navigations');
 assert_true((bool) preg_match('/Set-Cookie:[^\r\n]*Max-Age=\d+/i', $headResponse), 'Session cookie persists across browser restarts');
 
 // ─── SECURITY: SENSITIVE FILE ACCESS ────────────────────
@@ -2662,6 +2662,8 @@ $uploadFn = substr($src, strpos($src, 'uploadFiles(cardId, files) {'));
 $uploadFn = substr($uploadFn, 0, strpos($uploadFn, 'initDropZone()'));
 assert_true(str_contains($uploadFn, '.fail('), 'uploadFiles has a failure handler');
 assert_true(str_contains($uploadFn, 'this.toast('), 'uploadFiles toasts failed uploads');
+assert_true(str_contains($uploadFn, 'const total = files.length;'), 'uploadFiles captures the file count before clearing the input');
+assert_true(str_contains($uploadFn, 'failed.length < total'), 'uploadFiles refreshes after the input FileList is cleared');
 
 // Footer must not overlap content on long pages (flex layout, not fixed)
 assert_true(str_contains($src, "flex-direction: column") && str_contains($src, "height: 100dvh"), 'Body is a full-height flex app shell');
@@ -2728,6 +2730,8 @@ assert_true(str_contains($src, 'enterkeyhint="done"'), 'mobile keyboard offers a
 $createCardFn = substr($src, strpos($src, 'createCard(columnId, event) {'));
 $createCardFn = substr($createCardFn, 0, strpos($createCardFn, 'openCard(cardId) {'));
 assert_true(str_contains($createCardFn, '.fail('), 'createCard reports failed requests');
+assert_true(str_contains($createCardFn, "$('#new-card-title').blur();"), 'createCard dismisses the keyboard before submitting');
+assert_true(str_contains($createCardFn, 'setTimeout(submit, 250)'), 'createCard waits for the keyboard to settle before posting');
 
 // The update badge must not wipe project navbar actions
 $badgeFn = substr($src, strpos($src, '_updateSettingsBadge() {'));
@@ -2749,6 +2753,14 @@ assert_true(str_contains($src, "'<-'") && str_contains($src, "'\\u2190'"), "<- m
 assert_true(str_contains($src, '_applyReplacements('), '_applyReplacements helper defined');
 assert_true(str_contains($src, '_initQuillReplacements('), '_initQuillReplacements helper defined');
 assert_true(str_contains($src, 'quill.getText()'), 'Quill handler checks full editor text (not just delta fragment)');
+
+// Pasting a URL over selected text turns the selection into a link
+assert_true(str_contains($src, 'const _quillInstances = new WeakMap();'), 'Quill instances are registered for paste handling');
+assert_true(str_contains($src, '_quillInstances.set(quill.root, quill);'), 'each Quill editor registers its root');
+assert_true(str_contains($src, "document.addEventListener('paste'"), 'paste handler is registered');
+assert_true(str_contains($src, '_normalizePastedUrl(text)'), 'pasted text is checked for a URL');
+assert_true(str_contains($src, 'range.length === 0'), 'paste link conversion requires a selection');
+assert_true(str_contains($src, "quill.formatText(range.index, range.length, 'link', url, Quill.sources.USER)"), 'pasted URL is applied as a link to the selection');
 
 // Webhook UX overhaul: preset-specific fields, edit, test
 assert_true(str_contains($src, 'togglePresetFields()'), 'togglePresetFields function defined');

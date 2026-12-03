@@ -17,7 +17,7 @@ The entire application (backend logic, frontend markup, CSS, and JavaScript) liv
 - Move all cards from one column to another in a single action
 - Team management with roles (admin and member)
 - Guest access via shareable token links
-- WYSIWYG editor with markdown shortcuts for card descriptions and comments
+- WYSIWYG editor with markdown shortcuts and paste-over-selection link creation for card descriptions and comments
 - Typographic shortcuts, ligatures, e.g.: `:check:` becomes ✅, `->` becomes →, etc.
 - Fuzzy search across cards (title and description)
 - Keyboard shortcuts for common actions
@@ -278,6 +278,8 @@ For production, use Apache or Nginx with PHP-FPM. The key security consideration
   ```bash
   TASSSKS_SESSION_LIFETIME=604800 php -S localhost:2020 index.php  # 7 days
   ```
+
+  The session cookie uses `SameSite=Lax`, so a bookmark, home-screen icon, link, or SSO redirect can open the app without losing the session. Writes still require a CSRF token.
 
 - **HTTPS behind a reverse proxy.** Set `TASSSKS_FORCE_HTTPS=1` when TLS ends
   at a proxy, so the session cookie gets the `Secure` flag and HSTS is sent.
