@@ -1595,8 +1595,9 @@ function apiListProjects(): void
             LEFT JOIN last_seen ls ON ls.user_id = ? AND ls.card_id = c.id
             WHERE col.project_id = ?
             AND (ls.seen_at IS NULL OR cm.created_at > ls.seen_at)
+            AND (cm.user_id IS NULL OR cm.user_id != ?)
         ");
-    $stmt->execute([$user['id'], $project['id']]);
+    $stmt->execute([$user['id'], $project['id'], $user['id']]);
     $project['unread_comments'] = (int) $stmt->fetch()['unread'];
 
     $stmt = $db->prepare("SELECT 1 FROM project_owners WHERE project_id = ? AND user_id = ?");
@@ -4598,6 +4599,14 @@ $isGuestRequest = isset($_GET['guest']);
       border-color: var(--border-strong);
     }
 
+    .card.has-unread {
+      border-color: var(--danger);
+    }
+
+    .card.has-unread:hover {
+      border-color: var(--danger);
+    }
+
     .card.sortable-ghost {
       opacity: 0.4;
       background: var(--primary-light);
@@ -4916,6 +4925,10 @@ $isGuestRequest = isset($_GET['guest']);
       border: 1px solid var(--border);
       border-radius: var(--radius);
       margin-bottom: 8px;
+    }
+
+    #comments-seen-sentinel {
+      height: 1px;
     }
 
     .comment-header {
@@ -7810,7 +7823,7 @@ $isGuestRequest = isset($_GET['guest']);
           const unread = this.unreadCounts[card.id] || 0;
           const unreadBadge = unread ? `<span class="badge" title="${unread} new">${unread > 9 ? '9+' : unread}</span>` : '';
           return `
-            <div class="card" data-id="${card.id}" onclick="App.openCard(${card.id})">
+            <div class="card${unread ? ' has-unread' : ''}" data-id="${card.id}" onclick="App.openCard(${card.id})">
                 ${coverHtml}
                 ${tagsHtml ? `<div class="card-tags">${tagsHtml}</div>` : ''}
                 <div class="card-title flex-between items-start gap-2">
@@ -8088,6 +8101,7 @@ $isGuestRequest = isset($_GET['guest']);
         },
 
         openCard(cardId) {
+          this.disconnectCommentsSeen();
           const card = this.cards.find(c => c.id == cardId);
           if (!card) return;
           this._openCardId = cardId;
@@ -8196,6 +8210,7 @@ $isGuestRequest = isset($_GET['guest']);
                         <button class="btn btn-primary btn-sm" onclick="App.addComment(${cardId})">Comment</button>
                     </div>
                 </div>
+                <div id="comments-seen-sentinel" aria-hidden="true"></div>
                 <div id="card-comments">Loading...</div>
             </div>
         `;
@@ -8219,12 +8234,6 @@ $isGuestRequest = isset($_GET['guest']);
             });
           }, 50);
           this.loadComments(cardId);
-          this.api('mark_comments_seen', {
-            card_id: cardId
-          }, 'POST').done(() => {
-            delete this.unreadCounts[cardId];
-            $(`.card[data-id="${cardId}"] .badge`).remove();
-          });
           if (!this.isGuest) {
             this.initDropZone();
           }
@@ -8477,6 +8486,48 @@ $isGuestRequest = isset($_GET['guest']);
         },
 
         // COMMENTS
+        disconnectCommentsSeen() {
+          if (this._commentsSeenObserver) {
+            this._commentsSeenObserver.disconnect();
+            this._commentsSeenObserver = null;
+          }
+        },
+
+        // Mark the card's comments seen only when the comment list is actually
+        // visible. Comments are newest-first, so the sentinel sits at the start
+        // of the list: the newest comment is on screen when it fires.
+        observeCommentsSeen(cardId) {
+          this.disconnectCommentsSeen();
+          if (this.isGuest || this._openCardId == null || this._openCardId != cardId) return;
+          const root = document.querySelector('#modal-body .modal-body-scroll');
+          const sentinel = document.getElementById('comments-seen-sentinel');
+          if (!root || !sentinel) return;
+          if (!('IntersectionObserver' in window)) {
+            this.markCardCommentsSeen(cardId);
+            return;
+          }
+          this._commentsSeenObserver = new IntersectionObserver(entries => {
+            if (!entries.some(e => e.isIntersecting)) return;
+            this.disconnectCommentsSeen();
+            this.markCardCommentsSeen(cardId);
+          }, {
+            root,
+            threshold: 0
+          });
+          this._commentsSeenObserver.observe(sentinel);
+        },
+
+        markCardCommentsSeen(cardId) {
+          this.api('mark_comments_seen', {
+            card_id: cardId
+          }, 'POST').done(() => {
+            delete this.unreadCounts[cardId];
+            const $card = $(`.card[data-id="${cardId}"]`);
+            $card.find('.badge').remove();
+            $card.removeClass('has-unread');
+          });
+        },
+
         loadComments(cardId) {
           this.api('list_comments', {
             card_id: cardId
@@ -8502,6 +8553,7 @@ $isGuestRequest = isset($_GET['guest']);
                     </div>`;
               }).join('') : '<p class="text-no-comments">No comments yet.</p>';
               $('#card-comments').html(html);
+              this.observeCommentsSeen(cardId);
             } catch (e) {
               console.error('Failed to render comments:', e);
               $('#card-comments').html('<p class="text-no-comments">Failed to load comments.</p>');
@@ -10168,6 +10220,7 @@ $isGuestRequest = isset($_GET['guest']);
                     $('.modal').removeClass('modal-wide');
                     this._quill = null;
                     this._quillComment = null;
+                    this.disconnectCommentsSeen();
                     this._settingsTab = null;
                     if (this._openCardId && this.currentProject) {
                       this._navigating = true;

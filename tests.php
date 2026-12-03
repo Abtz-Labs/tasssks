@@ -607,6 +607,20 @@ $r = req('unread_counts', ['project_id' => $adminProjectId]);
 assert_eq(200, $r['status'], 'unread_counts after other comment');
 assert_eq(1, (int) ($r['body'][$unreadCardId] ?? 0), 'other user comment counts as unread');
 
+// list_projects unread counter matches the board (own comments excluded)
+$r = req('unread_counts', ['project_id' => $adminProjectId]);
+$boardUnreadTotal = array_sum($r['body']);
+$r = req('list_projects');
+$projectUnread = null;
+foreach ($r['body'] as $p) {
+  if ($p['id'] === $adminProjectId) {
+    $projectUnread = (int) $p['unread_comments'];
+    break;
+  }
+}
+assert_true($projectUnread !== null, 'project found in list_projects');
+assert_eq($boardUnreadTotal, $projectUnread, 'project unread counter equals board unread total');
+
 // ─── ACCOUNT ─────────────────────────────────────────────
 section('Account');
 
@@ -2984,6 +2998,32 @@ assert_true(
   preg_match('/openModal\([^)]*\)\s*\{.*?\.scrollTop\(0\)/s', $src) === 1,
   'openModal resets the modal body scroll to the top'
 );
+
+// Cards with unread comments must stand out on the board. Opening the card is
+// not enough: comments are marked seen only when the list scrolls into view, so
+// opening and closing a card without reading does not clear the badge.
+assert_true(str_contains($src, "' has-unread'"), 'unread card gets the has-unread class');
+assert_true(str_contains($src, '.card.has-unread {'), 'unread card highlight style exists');
+assert_true(str_contains($src, 'id="comments-seen-sentinel"'), 'comment seen sentinel exists');
+assert_true(str_contains($src, "removeClass('has-unread')"), 'marking seen clears the unread highlight');
+
+$observerStart = strpos($src, 'observeCommentsSeen(cardId) {');
+$observerEnd = strpos($src, 'markCardCommentsSeen(cardId) {', $observerStart);
+$observerFn = substr($src, $observerStart, $observerEnd - $observerStart);
+assert_true(str_contains($observerFn, 'new IntersectionObserver'), 'comments use an IntersectionObserver');
+assert_true(str_contains($observerFn, '#modal-body .modal-body-scroll'), 'observer is scoped to the modal scroll area');
+assert_true(str_contains($observerFn, 'this.markCardCommentsSeen(cardId)'), 'observer marks comments seen when visible');
+assert_true(str_contains($observerFn, 'this.disconnectCommentsSeen()'), 'observer disconnects after firing');
+
+$openCardStart = strpos($src, 'openCard(cardId) {');
+$openCardEnd = strpos($src, 'editCardTitleInline(cardId) {', $openCardStart);
+$openCardFn = substr($src, $openCardStart, $openCardEnd - $openCardStart);
+assert_true(!str_contains($openCardFn, "this.api('mark_comments_seen'"), 'opening a card does not mark comments seen');
+
+$loadCommentsStart = strpos($src, 'loadComments(cardId) {');
+$loadCommentsEnd = strpos($src, 'addComment(cardId) {', $loadCommentsStart);
+$loadCommentsFn = substr($src, $loadCommentsStart, $loadCommentsEnd - $loadCommentsStart);
+assert_true(str_contains($loadCommentsFn, 'this.observeCommentsSeen(cardId)'), 'observer starts after comments render');
 
 // ─── RESULTS ─────────────────────────────────────────────
 echo "\n" . colorBold(str_repeat('=', 80)) . "\n";

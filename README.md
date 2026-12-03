@@ -21,7 +21,7 @@ The entire application (backend logic, frontend markup, CSS, and JavaScript) liv
 - Typographic shortcuts, ligatures, e.g.: `:check:` becomes ✅, `->` becomes →, etc.
 - Fuzzy search across cards (title and description)
 - Keyboard shortcuts for common actions
-- Comments
+- Comments, with unread badges that clear when the comment thread is viewed
 - File attachments
 - Tags (global, color-coded)
 - Watcher system (get notified about cards or entire projects)
