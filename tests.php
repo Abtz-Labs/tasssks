@@ -2660,6 +2660,63 @@ assert_eq(403, $r['status'], 'member cannot set locale');
 $r = req('auth_set_locale', ['locale' => 'en'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'reset locale to en');
 
+// ─── TIMEZONE SETTINGS ───────────────────────────────────
+section('Timezone Settings');
+
+// Users start with an empty timezone (browser default).
+$r = req('auth_status');
+assert_true(array_key_exists('timezone', $r['body']['user']), 'auth_status returns user timezone');
+assert_eq('', $r['body']['user']['timezone'], 'default user timezone is empty');
+
+// Set a timezone from account settings.
+$r = req('account_update', ['name' => 'Admin', 'email' => 'admin@test.com', 'timezone' => 'America/Sao_Paulo'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'account_update accepts a valid timezone');
+
+$r = req('auth_status');
+assert_eq('America/Sao_Paulo', $r['body']['user']['timezone'], 'user timezone persisted');
+
+// Invalid timezone names are rejected.
+$r = req('account_update', ['name' => 'Admin', 'email' => 'admin@test.com', 'timezone' => 'Not A Zone'], 'POST', $adminCsrf);
+assert_eq(400, $r['status'], 'invalid timezone rejected');
+
+$r = req('account_update', ['name' => 'Admin', 'email' => 'admin@test.com', 'timezone' => '../etc/passwd'], 'POST', $adminCsrf);
+assert_eq(400, $r['status'], 'path-like timezone rejected');
+
+// Omitting timezone keeps the stored value (API backward compatibility).
+$r = req('account_update', ['name' => 'Admin', 'email' => 'admin@test.com'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'account_update without timezone succeeds');
+$r = req('auth_status');
+assert_eq('America/Sao_Paulo', $r['body']['user']['timezone'], 'omitted timezone is preserved');
+
+// Guests have their own timezone definition.
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Timezone Guest', 'can_comment' => 1], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'create guest for timezone test');
+$tzGuestToken = $r['body']['token'];
+
+$r = req('guest_project_info', ['token' => $tzGuestToken]);
+assert_eq(200, $r['status'], 'guest project info returns 200');
+assert_eq('', $r['body']['timezone'], 'default guest timezone is empty');
+
+$r = req('guest_set_timezone', ['token' => $tzGuestToken, 'timezone' => 'Europe/Berlin'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'guest timezone can be set');
+
+$r = req('guest_project_info', ['token' => $tzGuestToken]);
+assert_eq('Europe/Berlin', $r['body']['timezone'], 'guest timezone persisted');
+
+$r = req('guest_set_timezone', ['token' => $tzGuestToken, 'timezone' => 'Bad/../Zone'], 'POST', $adminCsrf);
+assert_eq(400, $r['status'], 'invalid guest timezone rejected');
+
+$r = req('guest_set_timezone', ['token' => 'no-such-token', 'timezone' => 'UTC'], 'POST', $adminCsrf);
+assert_eq(404, $r['status'], 'unknown guest token rejected');
+
+// The UI renders UTC timestamps through the timezone-aware formatter.
+$src = file_get_contents(__DIR__ . '/index.php');
+assert_true(str_contains($src, 'formatDateTime(str)'), 'timezone-aware formatDateTime helper exists');
+assert_true(str_contains($src, 'id="account-timezone"'), 'account settings expose a timezone selector');
+assert_true(str_contains($src, 'this.formatDateTime(card.created_at)'), 'card timestamps use the timezone formatter');
+assert_true(str_contains($src, 'this.formatDateTime(c.created_at)'), 'comment timestamps use the timezone formatter');
+assert_true(str_contains($src, "if (\$version < 13)"), 'timezone migration is versioned');
+
 // ─── CODE QUALITY ────────────────────────────────────────
 section('Code Quality');
 
@@ -2966,7 +3023,8 @@ assert_true(str_contains($src, 'ALTER TABLE users ADD COLUMN session_version'), 
 assert_true(str_contains($src, 'ALTER TABLE login_attempts ADD COLUMN email'), 'migration adds email to login_attempts');
 assert_true(str_contains($src, 'ALTER TABLE users ADD COLUMN password_reset_required'), 'migration adds password_reset_required to users');
 assert_true(str_contains($src, 'ALTER TABLE time_entries ADD COLUMN finished_at'), 'migration adds finished_at to time_entries');
-assert_true(str_contains($src, 'user_version = 12'), 'migration version bumped to 12');
+assert_true(str_contains($src, 'ALTER TABLE users ADD COLUMN timezone'), 'migration adds timezone to users');
+assert_true(str_contains($src, 'user_version = 13'), 'migration version bumped to 13');
 
 // Backend: reorder_projects endpoint
 assert_true(str_contains($src, 'reorder_projects'), 'reorder_projects route exists');

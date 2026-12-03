@@ -127,9 +127,13 @@ The first column has no menu, because it cannot be deleted.
 
 Admins can invite team members from the Account menu (Team section). Members can create their own projects and collaborate on projects where they are added as owners. New members set their own password and save a recovery key on first login.
 
+### Account Settings & Timezone
+
+Open **Account** from the user menu to change your name, email, password, and timezone. Timestamps are stored in UTC (project creation, card creation and updates, comments, API tokens) and displayed in the selected timezone. Leave the timezone on **System default** to follow your browser.
+
 ### Guests
 
-Share a project with external collaborators by creating a guest link (project settings). Guests can view the board, add cards, and post comments (but cannot modify structure or settings).
+Share a project with external collaborators by creating a guest link (project settings). Guests can view the board, add cards, and post comments (but cannot modify structure or settings). Each guest browser reports its timezone once, so timestamps on shared boards are shown in the guest's local time.
 
 From the Guests tab in project settings, you can configure:
 

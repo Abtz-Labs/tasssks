@@ -107,6 +107,7 @@ function initDatabase(): void
             email TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL DEFAULT 'member',
+            timezone TEXT NOT NULL DEFAULT '',
             created_at TEXT DEFAULT (datetime('now'))
         );
         CREATE TABLE IF NOT EXISTS projects (
@@ -171,6 +172,7 @@ function initDatabase(): void
             name TEXT NOT NULL,
             email TEXT DEFAULT '',
             can_comment INTEGER DEFAULT 1,
+            timezone TEXT NOT NULL DEFAULT '',
             created_at TEXT DEFAULT (datetime('now')),
             FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
         );
@@ -426,7 +428,19 @@ function migrateDatabase(PDO $db): void
     }
   }
 
-  $db->exec('PRAGMA user_version = 12');
+  // Version 12 → 13: per-user and per-guest timezone for rendering timestamps
+  if ($version < 13) {
+    $cols = $db->query("PRAGMA table_info(users)")->fetchAll(PDO::FETCH_COLUMN, 1);
+    if (!in_array('timezone', $cols)) {
+      $db->exec("ALTER TABLE users ADD COLUMN timezone TEXT NOT NULL DEFAULT ''");
+    }
+    $cols = $db->query("PRAGMA table_info(guests)")->fetchAll(PDO::FETCH_COLUMN, 1);
+    if (!in_array('timezone', $cols)) {
+      $db->exec("ALTER TABLE guests ADD COLUMN timezone TEXT NOT NULL DEFAULT ''");
+    }
+  }
+
+  $db->exec('PRAGMA user_version = 13');
 }
 
 // ============================================================================
@@ -504,6 +518,12 @@ function getInput(): array
 function generateToken(int $length = 32): string
 {
   return bin2hex(random_bytes($length / 2));
+}
+
+function isValidTimezoneName(string $timezone): bool
+{
+  // IANA names such as America/Sao_Paulo, UTC, or Etc/GMT+3.
+  return (bool) preg_match('/^[A-Za-z][A-Za-z0-9_+\-]{0,63}(\/[A-Za-z0-9_+\-]{1,63})*$/', $timezone);
 }
 
 function formatBytes(int $bytes): string
@@ -596,7 +616,7 @@ function getCurrentUser(): ?array
   $userId = $_SESSION['user_id'] ?? null;
   if (!$userId) return null;
   $db = getDb();
-  $stmt = $db->prepare("SELECT id, name, email, role, session_version FROM users WHERE id = ?");
+  $stmt = $db->prepare("SELECT id, name, email, role, timezone, session_version FROM users WHERE id = ?");
   $stmt->execute([$userId]);
   $user = $stmt->fetch();
   if (!$user) return null;
@@ -932,7 +952,7 @@ if (str_starts_with($authHeader, 'Bearer ')) {
   $stmt->execute([$hash]);
   $tokenRow = $stmt->fetch();
   if ($tokenRow) {
-    $userStmt = $db->prepare("SELECT id, name, email, role FROM users WHERE id = ?");
+    $userStmt = $db->prepare("SELECT id, name, email, role, timezone FROM users WHERE id = ?");
     $userStmt->execute([$tokenRow['user_id']]);
     $tokenUser = $userStmt->fetch();
     if (!$tokenUser) {
@@ -981,6 +1001,7 @@ if ($action) {
     'update_project' => apiUpdateProject(),
     'delete_project' => apiDeleteProject(),
     'guest_project_info' => apiGuestProjectInfo(),
+    'guest_set_timezone' => apiGuestSetTimezone(),
     'reorder_projects' => apiReorderProjects(),
 
     // Columns
@@ -1314,10 +1335,16 @@ function apiAccountUpdate(): void
   $email = trim(strtolower($input['email'] ?? ''));
   $password = $input['password'] ?? '';
   $currentPassword = $input['current_password'] ?? '';
+  $timezone = array_key_exists('timezone', $input)
+    ? trim((string) $input['timezone'])
+    : ($user['timezone'] ?? '');
 
   if (!$name) jsonResponse(['error' => 'Name is required'], 400);
   if (!$email || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
     jsonResponse(['error' => 'Valid email is required'], 400);
+  }
+  if ($timezone !== '' && !isValidTimezoneName($timezone)) {
+    jsonResponse(['error' => 'Invalid timezone'], 400);
   }
 
   $db = getDb();
@@ -1351,8 +1378,8 @@ function apiAccountUpdate(): void
       }
     }
     $hash = password_hash($password, PASSWORD_BCRYPT);
-    $db->prepare("UPDATE users SET name = ?, email = ?, password_hash = ?, session_version = session_version + 1, password_reset_required = 0 WHERE id = ?")
-      ->execute([$name, $email, $hash, $user['id']]);
+    $db->prepare("UPDATE users SET name = ?, email = ?, timezone = ?, password_hash = ?, session_version = session_version + 1, password_reset_required = 0 WHERE id = ?")
+      ->execute([$name, $email, $timezone, $hash, $user['id']]);
     if (!$forcedReset) {
       $response['recovery_key'] = rotateRecoveryKey($user['id']);
     }
@@ -1370,7 +1397,7 @@ function apiAccountUpdate(): void
       notifyEvent($p['project_id'], 'password_changed', ['user_name' => $user['name']], $user['id'], $user['name']);
     }
   } else {
-    $db->prepare("UPDATE users SET name = ?, email = ? WHERE id = ?")->execute([$name, $email, $user['id']]);
+    $db->prepare("UPDATE users SET name = ?, email = ?, timezone = ? WHERE id = ?")->execute([$name, $email, $timezone, $user['id']]);
   }
 
   jsonResponse($response);
@@ -1623,7 +1650,7 @@ function apiGuestProjectInfo(): void
   if (!$token) jsonResponse(['error' => 'Missing token'], 400);
 
   $db = getDb();
-  $stmt = $db->prepare("SELECT p.id, p.name, p.slug, p.guest_can_create_cards, p.guest_can_sort_cards, p.guest_can_view_time, g.name as guest_name, g.email as guest_email FROM guests g JOIN projects p ON g.project_id = p.id WHERE g.token = ?");
+  $stmt = $db->prepare("SELECT p.id, p.name, p.slug, p.guest_can_create_cards, p.guest_can_sort_cards, p.guest_can_view_time, g.name as guest_name, g.email as guest_email, g.timezone as guest_timezone FROM guests g JOIN projects p ON g.project_id = p.id WHERE g.token = ?");
   $stmt->execute([$token]);
   $row = $stmt->fetch();
   if (!$row) jsonResponse(['error' => 'Invalid token'], 404);
@@ -1631,8 +1658,31 @@ function apiGuestProjectInfo(): void
   $row['guest_can_sort_cards'] = (int) $row['guest_can_sort_cards'];
   $row['guest_can_view_time'] = (int) $row['guest_can_view_time'];
   $row['guest_has_email'] = !empty($row['guest_email']);
-  unset($row['guest_email']);
+  $row['timezone'] = $row['guest_timezone'] ?? '';
+  unset($row['guest_email'], $row['guest_timezone']);
   jsonResponse($row);
+}
+
+function apiGuestSetTimezone(): void
+{
+  $input = getInput();
+  $token = trim($input['token'] ?? ($_GET['guest'] ?? ''));
+  $timezone = trim((string) ($input['timezone'] ?? ''));
+
+  if (!$token) jsonResponse(['error' => 'Missing token'], 400);
+  if ($timezone !== '' && !isValidTimezoneName($timezone)) {
+    jsonResponse(['error' => 'Invalid timezone'], 400);
+  }
+
+  $db = getDb();
+  $stmt = $db->prepare("UPDATE guests SET timezone = ? WHERE token = ?");
+  $stmt->execute([$timezone, $token]);
+
+  $check = $db->prepare("SELECT 1 FROM guests WHERE token = ?");
+  $check->execute([$token]);
+  if (!$check->fetch()) jsonResponse(['error' => 'Invalid token'], 404);
+
+  jsonResponse(['ok' => true]);
 }
 
 function apiCreateProject(): void
@@ -7322,6 +7372,7 @@ $isGuestRequest = isset($_GET['guest']);
         guestToken: null,
         guestName: '',
         user: null,
+        timezone: '',
         unreadCounts: {},
         appName: '<?= APP_NAME ?>',
         _activeRequests: 0,
@@ -7365,6 +7416,16 @@ $isGuestRequest = isset($_GET['guest']);
               this.guestName = project.guest_name || 'Guest';
               this.currentProject = project;
               this.projects = [project];
+              this.timezone = project.timezone || '';
+              const detectedTimezone = this.detectTimezone();
+              if (!project.timezone && detectedTimezone) {
+                this.api('guest_set_timezone', {
+                  token: this.guestToken,
+                  timezone: detectedTimezone
+                }, 'POST').done(() => {
+                  this.timezone = detectedTimezone;
+                });
+              }
               this.api('list_columns', {
                 project_id: project.id
               }).done(columns => {
@@ -7386,6 +7447,7 @@ $isGuestRequest = isset($_GET['guest']);
                 setTimeout(() => $('#setup-name').focus(), 100);
               } else if (status.authenticated) {
                 this.user = status.user;
+                this.timezone = status.user.timezone || '';
                 this.handleRoute();
                 // Auto-check for updates (fire-and-forget, admin only)
                 if (this.user.role === 'admin') {
@@ -7520,6 +7582,7 @@ $isGuestRequest = isset($_GET['guest']);
             }
             this.api('auth_status').done(status => {
               this.user = status.user;
+              this.timezone = status.user.timezone || '';
               this.appVersion = status.version || this.appVersion;
               this.updateAvailable = status.update_available || false;
               this.handleRoute();
@@ -7697,7 +7760,7 @@ $isGuestRequest = isset($_GET['guest']);
                 <span class="project-index">${i + 1}</span>
                 <div class="project-card-info">
                     <h3>${this.esc(p.name)} ${watchIcon}</h3>
-                    <span>Created ${p.created_at}</span>
+                    <span>Created ${this.formatDateTime(p.created_at)}</span>
                 </div>
                 <div class="flex-center gap-2">
                     ${badgeHtml}
@@ -8352,8 +8415,8 @@ $isGuestRequest = isset($_GET['guest']);
                 <div class="card-detail-meta">
                     <span><strong>ID:</strong> #${card.id}</span>
                     ${card.author_name ? `<span><strong>Author:</strong> ${this.esc(card.author_name)}</span>` : '<span></span>'}
-                    <span><strong>Created:</strong> ${card.created_at}</span>
-                    ${card.updated_at !== card.created_at ? `<span><strong>Updated:</strong> ${card.updated_at}</span>` : '<span></span>'}
+                    <span><strong>Created:</strong> ${this.formatDateTime(card.created_at)}</span>
+                    ${card.updated_at !== card.created_at ? `<span><strong>Updated:</strong> ${this.formatDateTime(card.updated_at)}</span>` : '<span></span>'}
                 </div>
                 <div class="card-detail-actions-col">
                     ${watchBtn}
@@ -8363,7 +8426,7 @@ $isGuestRequest = isset($_GET['guest']);
             <div id="time-section-${cardId}" class="hidden time-section">
                 <div class="time-form">
                     <div class="time-form-row">
-                        <input type="date" id="time-date" value="${new Date().toISOString().slice(0,10)}">
+                        <input type="date" id="time-date" value="${this.toLocalDateStr(new Date())}">
                         <div class="time-input-group">
                             <input type="time" id="time-start" title="Start time">
                             <button type="button" class="btn btn-ghost time-now-btn" onclick="App.setTimeNow('time-start')" title="Set current time">Now</button>
@@ -8753,7 +8816,7 @@ $isGuestRequest = isset($_GET['guest']);
                         <div class="comment-header">
                             <span class="comment-author">${this.esc(c.author_name)} wrote:</span>
                             <span class="flex-center gap-2">
-                                <span class="comment-date">${c.created_at}</span>
+                                <span class="comment-date">${this.formatDateTime(c.created_at)}</span>
                                 ${isOwn ? `<button class="btn btn-ghost btn-sm btn-comment" onclick="App.editComment(${c.id},${cardId})"><svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button>
                                 <button class="btn btn-ghost btn-sm btn-comment-danger" onclick="App.deleteComment(${c.id},${cardId})"><svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg></button>` : ''}
                             </span>
@@ -8888,11 +8951,12 @@ $isGuestRequest = isset($_GET['guest']);
             const notif = notifRes[0] || notifRes;
             const tokens = tokensRes[0] || tokensRes;
             this.user = status.user;
+            this.timezone = status.user.timezone || '';
             const tokenRows = tokens.length ? tokens.map(t => `
                 <div class="api-token-row">
                     <div>
                         <strong>${this.esc(t.name)}</strong>
-                        <span class="text-muted text-sm ml-2">Created ${t.created_at}${t.last_used_at ? ' · Last used ' + t.last_used_at : ''}</span>
+                        <span class="text-muted text-sm ml-2">Created ${this.formatDateTime(t.created_at)}${t.last_used_at ? ' · Last used ' + this.formatDateTime(t.last_used_at) : ''}</span>
                     </div>
                     <button type="button" class="btn btn-sm btn-danger" onclick="App.revokeApiToken(${t.id},${this.jsArg(t.name)})">Revoke</button>
                 </div>
@@ -8910,6 +8974,10 @@ $isGuestRequest = isset($_GET['guest']);
                         </div>
                         <div class="form-group"><label>Email</label>
                             <input type="text" id="account-email" value="${this.escAttr(this.user.email)}">
+                        </div>
+                        <div class="form-group"><label>Timezone</label>
+                            <select id="account-timezone" class="select-full">${this.timezoneOptions()}</select>
+                            <div class="form-group-hint">All timestamps are shown in this timezone.</div>
                         </div>
                         <div class="card-detail-section mt-4"><h4>Change Password</h4>
                             <div class="form-group"><label>Current Password</label>
@@ -8968,6 +9036,7 @@ $isGuestRequest = isset($_GET['guest']);
           const email = $('#account-email').val().trim();
           const password = $('#account-new-pw').val();
           const currentPassword = $('#account-current-pw').val();
+          const timezone = $('#account-timezone').val() || '';
 
           if (!name || !email) {
             this.toast('Name and email are required.');
@@ -8980,7 +9049,8 @@ $isGuestRequest = isset($_GET['guest']);
 
           const payload = {
             name,
-            email
+            email,
+            timezone
           };
           if (password) {
             payload.password = password;
@@ -8993,6 +9063,8 @@ $isGuestRequest = isset($_GET['guest']);
           this.api('account_update', payload, 'POST').done((res) => {
             this.user.name = name;
             this.user.email = email;
+            this.user.timezone = timezone;
+            this.timezone = timezone;
             this.api('update_notification_settings', {
               email: notifEmail,
               delivery: notifDelivery
@@ -9099,7 +9171,7 @@ $isGuestRequest = isset($_GET['guest']);
                 (e.locked ? '<span class="time-locked" title="Locked: more than 24 hours after finishing">&#128274;</span>' : '');
               return `<tr${inProgress ? ' class="in-progress"' : ''}>
                     <td>${timeCol}</td>
-                    <td>${this.esc(e.worked_at)}</td>
+                    <td>${this.esc(this.formatDate(e.worked_at))}</td>
                     <td>${this.esc(e.note)}</td>
                     <td>${this.esc(e.author_name)}</td>
                     <td>${actions}</td>
@@ -9446,7 +9518,7 @@ $isGuestRequest = isset($_GET['guest']);
             const rows = tokens.map(t => `
                 <div class="api-token-row">
                     <div><strong>${this.esc(t.name)}</strong>
-                        <span class="text-muted text-sm ml-2">Created ${t.created_at}${t.last_used_at ? ' · Last used ' + t.last_used_at : ''}</span>
+                        <span class="text-muted text-sm ml-2">Created ${this.formatDateTime(t.created_at)}${t.last_used_at ? ' · Last used ' + this.formatDateTime(t.last_used_at) : ''}</span>
                     </div>
                     <button type="button" class="btn btn-sm btn-danger" onclick="App.revokeApiToken(${t.id},${this.jsArg(t.name)})">Revoke</button>
                 </div>
@@ -9737,6 +9809,52 @@ $isGuestRequest = isset($_GET['guest']);
           });
         },
 
+        detectTimezone() {
+          try {
+            return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+          } catch {
+            return 'UTC';
+          }
+        },
+
+        currentTimezone() {
+          return this.timezone || this.detectTimezone();
+        },
+
+        timezoneOptions() {
+          let zones = [];
+          try {
+            zones = typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : [];
+          } catch {
+            zones = [];
+          }
+          if (!zones.length) {
+            zones = ['UTC', 'Africa/Cairo', 'America/Chicago', 'America/Los_Angeles', 'America/New_York', 'America/Sao_Paulo', 'Asia/Tokyo', 'Australia/Sydney', 'Europe/Berlin', 'Europe/London', 'Europe/Paris'];
+          }
+          if (!zones.includes('UTC')) zones = ['UTC', ...zones];
+          if (this.timezone && !zones.includes(this.timezone)) zones = [this.timezone, ...zones];
+          return `<option value="">System default (${this.esc(this.detectTimezone())})</option>` +
+            zones.map(z => `<option value="${this.escAttr(z)}" ${this.timezone === z ? 'selected' : ''}>${this.esc(z)}</option>`).join('');
+        },
+
+        formatDateTime(str) {
+          if (!str) return '';
+          try {
+            // Database timestamps are UTC without a zone marker.
+            let iso = String(str).trim().replace(' ', 'T');
+            if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso)) iso += 'Z';
+            const d = new Date(iso);
+            if (isNaN(d.getTime())) return str;
+            return new Intl.DateTimeFormat(this.locale || 'en', {
+              dateStyle: 'medium',
+              timeStyle: 'short',
+              timeZone: this.currentTimezone()
+            }).format(d);
+          } catch {
+            return str;
+          }
+        },
+
         formatDate(str) {
           if (!str) return '';
           try {
@@ -9760,11 +9878,11 @@ $isGuestRequest = isset($_GET['guest']);
           this.api('check_update').done((res) => {
             if (res.update_available) {
               $info.html(`<p class="text-sm">A new version is available: <strong>#${res.latest_version}</strong></p>
-                    <p class="text-xs text-light mt-1">Last checked: ${res.last_checked}</p>`);
+                    <p class="text-xs text-light mt-1">Last checked: ${this.formatDateTime(res.last_checked)}</p>`);
               $('#apply-update-btn').removeClass('hidden');
             } else {
               $info.html(`<p class="text-sm">You are up to date (<strong>#${res.current_version}</strong>)</p>
-                    <p class="text-xs text-light mt-1">Last checked: ${res.last_checked}</p>`);
+                    <p class="text-xs text-light mt-1">Last checked: ${this.formatDateTime(res.last_checked)}</p>`);
             }
             this.updateAvailable = res.update_available;
             this._updateSettingsBadge();
@@ -10218,6 +10336,10 @@ $isGuestRequest = isset($_GET['guest']);
                 <p class="text-base text">Leave the end time empty to keep the timer running, then press <strong>End</strong> when you stop. While it runs, the card shows a pulsing clock and the elapsed time, updated every second, and the stopwatch button inside the card shows the same live time. The form stays open after you save, and the pencil icon on your entries lets you change the date, times, or note.</p>
                 <p class="text-base text">Only the author, project owners, and admins can edit or delete an entry. Entries are locked 24 hours after they are finished.</p>
                 <p class="text-base text">Moving a card to another column stops its running timer automatically.</p>
+            </div>
+            <div class="card-detail-section">
+                <h4>Timezone</h4>
+                <p class="text-base text">Choose your timezone in <strong>Account</strong> so dates and times appear in your local zone. Timestamps are stored in UTC and converted for display. Guests use the timezone reported by their browser automatically.</p>
             </div>
             <div class="card-detail-section">
                 <h4>Notification Preferences</h4>
