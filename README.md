@@ -28,7 +28,7 @@ The entire application (backend logic, frontend markup, CSS, and JavaScript) liv
 - Webhook integrations (Slack, Telegram, generic JSON)
 - Email notifications via SMTP (immediate or daily digest)
 - Queue-based email delivery (non-blocking, cron-powered)
-- Time tracking with start/end times or manual duration entry
+- Time tracking with start/end times or manual duration entry, plus a live running-timer indicator on the card
 - Built-in auto-update checker (admin only)
 
 ## Requirements
@@ -144,7 +144,7 @@ Track time spent on cards. Click the stopwatch icon on any card to open the time
 
 - **Start/End times** — fill start time when you begin, come back later to fill end time. The duration is calculated automatically. Use the clock buttons to set the current time with one click.
 - **Manual duration** — type directly in the duration field (e.g. `1h30m`, `45m`, `2h`).
-- **In-progress entries** — set only a start time to mark work as ongoing. An "End" button appears in the entry list to complete it later.
+- **In-progress entries** — set only a start time to mark work as ongoing. An "End" button appears in the entry list to complete it later. While it runs, the card shows a pulsing clock and the elapsed time, updated every second. The stopwatch button inside the card shows the same live elapsed time.
 
 If the end time is earlier than the start time, it counts on the next day: `23:00 → 01:00` is 2h, and the entry is marked with `+1d`. The form stays open after saving, so you can log several entries in a row. Click the pencil icon on an entry to change its date, times, or note.
 

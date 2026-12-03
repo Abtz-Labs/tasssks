@@ -2308,6 +2308,55 @@ $r = req('list_time_entries', ['card_id' => $timeCardId], 'GET', '', $cookieFile
 $stillRunning = array_values(array_filter($r['body'], fn($e) => $e['id'] == $stillRunningId))[0] ?? null;
 assert_eq(null, $stillRunning['end_time'], 'reordering inside the same stack keeps the timer running');
 
+// --- Card list exposes the running timer for the board indicator ---
+$r = req('create_card', ['column_id' => $colId, 'title' => 'Live timer card'], 'POST', $adminCsrf);
+$liveTimerCardId = $r['body']['id'];
+$timerStart = gmdate('H:i', time() - 3600);
+$timerDate = gmdate('Y-m-d', time() - 3600);
+$r = req('create_time_entry', ['card_id' => $liveTimerCardId, 'start_time' => $timerStart, 'worked_at' => $timerDate, 'tz_offset' => 0], 'POST', $adminCsrf);
+$liveTimerEntryId = $r['body']['id'];
+
+$r = req('list_cards', ['project_id' => $adminProjectId], 'GET', '', $cookieFile);
+$liveCard = array_values(array_filter($r['body'], fn($c) => $c['id'] == $liveTimerCardId))[0] ?? null;
+$runningTime = $liveCard['running_time'] ?? null;
+assert_eq($liveTimerEntryId, (int)($runningTime['id'] ?? 0), 'card reports the running time entry');
+// The start is stored as HH:MM, so up to 59 seconds are lost to rounding.
+assert_true($runningTime !== null && (int)$runningTime['elapsed_seconds'] >= 3600 && (int)$runningTime['elapsed_seconds'] <= 3660, 'card reports elapsed seconds since the timer started');
+
+$r = req('update_time_entry', ['id' => $liveTimerEntryId, 'end_time' => gmdate('H:i')], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'end the live timer');
+$r = req('list_cards', ['project_id' => $adminProjectId], 'GET', '', $cookieFile);
+$liveCard = array_values(array_filter($r['body'], fn($c) => $c['id'] == $liveTimerCardId))[0] ?? null;
+assert_eq(null, $liveCard['running_time'], 'ended timer clears the card indicator');
+
+req('delete_time_entry', ['id' => $liveTimerEntryId], 'POST', $adminCsrf);
+req('delete_card', ['id' => $liveTimerCardId], 'POST', $adminCsrf);
+
+// Two timers started in the same minute must not show the same elapsed time:
+// start_time is HH:MM, so the server uses created_at (seconds) when it matches.
+$sameMinuteCards = [];
+$sameMinuteEntries = [];
+foreach (['A', 'B'] as $suffix) {
+  $r = req('create_card', ['column_id' => $colId, 'title' => "Same minute timer $suffix"], 'POST', $adminCsrf);
+  $sameMinuteCards[$suffix] = $r['body']['id'];
+  $r = req('create_time_entry', ['card_id' => $sameMinuteCards[$suffix], 'start_time' => gmdate('H:i'), 'worked_at' => gmdate('Y-m-d'), 'tz_offset' => 0], 'POST', $adminCsrf);
+  $sameMinuteEntries[$suffix] = $r['body']['id'];
+  if ($suffix === 'A') sleep(2);
+}
+$r = req('list_cards', ['project_id' => $adminProjectId], 'GET', '', $cookieFile);
+$sameMinuteElapsed = [];
+foreach ($r['body'] as $card) {
+  if (in_array((int)$card['id'], array_map('intval', $sameMinuteCards), true)) {
+    $sameMinuteElapsed[$card['title']] = (int)($card['running_time']['elapsed_seconds'] ?? -1);
+  }
+}
+$elapsedA = $sameMinuteElapsed['Same minute timer A'] ?? -1;
+$elapsedB = $sameMinuteElapsed['Same minute timer B'] ?? -1;
+assert_true($elapsedA >= 0 && $elapsedB >= 0 && abs($elapsedA - $elapsedB) >= 2, 'timers started in the same minute get distinct elapsed times');
+
+foreach ($sameMinuteEntries as $entryId) req('delete_time_entry', ['id' => $entryId], 'POST', $adminCsrf);
+foreach ($sameMinuteCards as $cardId) req('delete_card', ['id' => $cardId], 'POST', $adminCsrf);
+
 // Auto-close must use the user's timezone when the client clock is missing
 // (regression: the server's UTC time was recorded as the end time).
 $jst = -540;
@@ -2395,7 +2444,7 @@ section('Updates');
 // auth_status returns version field
 $r = req('auth_status');
 assert_true(isset($r['body']['version']), 'auth_status returns version field');
-assert_eq('0.3.4', $r['body']['version'], 'version matches expected value');
+assert_eq('0.3.5', $r['body']['version'], 'version matches expected value');
 
 // auth_status returns update_available field
 assert_true(array_key_exists('update_available', $r['body']), 'auth_status returns update_available field');
@@ -2431,6 +2480,12 @@ assert_true(
   str_contains($source, "version_compare(\$newVersion, APP_VERSION, '>')"),
   'apply_update only applies strictly newer versions'
 );
+
+// The board card and the modal's tracking button must count from the same
+// anchor, otherwise the modal restarts from a stale server elapsed value.
+assert_true(str_contains($source, 'cardElapsedSeconds(card)'), 'running timers use a shared elapsed helper');
+assert_true(str_contains($source, 'runningTime._since'), 'board timer stores the shared anchor');
+assert_true(str_contains($source, 'running._since'), 'modal tracking button uses the shared anchor');
 
 // apply_update requires admin (unauthenticated returns 403)
 $noAuthCookie2 = tempnam(sys_get_temp_dir(), 'kanban_noauth_');

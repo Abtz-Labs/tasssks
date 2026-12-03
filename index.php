@@ -1959,6 +1959,16 @@ function apiListCards(): void
       $timeStmt = $db->prepare("SELECT COALESCE(SUM(minutes), 0) as total FROM time_entries WHERE card_id = ?");
       $timeStmt->execute([$card['id']]);
       $card['total_minutes'] = (int) $timeStmt->fetch()['total'];
+
+      $runningStmt = $db->prepare("SELECT id, start_time, worked_at, tz_offset, created_at FROM time_entries WHERE card_id = ? AND start_time IS NOT NULL AND start_time != '' AND (end_time IS NULL OR end_time = '') ORDER BY id DESC LIMIT 1");
+      $runningStmt->execute([$card['id']]);
+      $running = $runningStmt->fetch();
+      $card['running_time'] = $running ? [
+        'id' => (int) $running['id'],
+        'start_time' => $running['start_time'],
+        'worked_at' => $running['worked_at'],
+        'elapsed_seconds' => timeEntryElapsedSeconds($running),
+      ] : null;
     }
 
     $wcStmt = $db->prepare("SELECT (SELECT COUNT(*) FROM watchers WHERE project_id = ? AND card_id = ?) + (SELECT COUNT(*) FROM guest_watchers WHERE project_id = ? AND card_id = ?) as cnt");
@@ -3309,6 +3319,26 @@ function endRunningTimeEntries(int $cardId, string $at = '', ?int $tzOffset = nu
     $upd->execute([$end, calcMinutesFromTimes($row['start_time'], $end), gmdate('Y-m-d H:i:s'), $row['id']]);
   }
   return count($rows);
+}
+
+function timeEntryElapsedSeconds(array $entry): int
+{
+  if (empty($entry['start_time'])) return 0;
+  $start = strtotime($entry['worked_at'] . ' ' . $entry['start_time'] . ' UTC');
+  if ($start === false) return 0;
+  // tz_offset is the browser's getTimezoneOffset(): local time = UTC - offset.
+  $offset = $entry['tz_offset'] !== null
+    ? (int) $entry['tz_offset']
+    : -(int) round(date('Z') / 60);
+  $started = $start + $offset * 60;
+  // start_time has minute precision. When the timer was started in the current
+  // minute, created_at carries the real second, so two timers started in the
+  // same minute do not show the same elapsed time.
+  $created = !empty($entry['created_at']) ? strtotime($entry['created_at'] . ' UTC') : false;
+  if ($created !== false && abs($created - $started) <= 60) {
+    $started = $created;
+  }
+  return max(0, time() - $started);
 }
 
 function isValidDateYmd(string $date): bool
@@ -4677,6 +4707,31 @@ $isGuestRequest = isset($_GET['guest']);
       gap: 8px;
       font-size: 12px;
       color: var(--text-light);
+    }
+
+    .card-timer {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      color: var(--danger);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .card-timer svg,
+    .card-timer-running svg {
+      animation: card-timer-pulse 1.6s ease-in-out infinite;
+    }
+
+    @keyframes card-timer-pulse {
+      0%,
+      100% {
+        opacity: 1;
+      }
+
+      50% {
+        opacity: 0.3;
+      }
     }
 
     /* Add column */
@@ -7835,6 +7890,7 @@ $isGuestRequest = isset($_GET['guest']);
             board.append('<div class="add-column" onclick="App.showAddColumn()">+ Add Column</div>');
           }
           this.initSortable();
+          this.startCardTimers();
 
           if (this._pendingCardOpen) {
             const cardId = this._pendingCardOpen;
@@ -7854,6 +7910,9 @@ $isGuestRequest = isset($_GET['guest']);
           const commentCount = card.comment_count || 0;
           const unread = this.unreadCounts[card.id] || 0;
           const unreadBadge = unread ? `<span class="badge" title="${unread} new">${unread > 9 ? '9+' : unread}</span>` : '';
+          const runningTime = card.running_time;
+          const elapsed = runningTime ? this.cardElapsedSeconds(card) : 0;
+          const timerHtml = runningTime ? `<span class="card-timer" data-elapsed="${runningTime.elapsed_seconds}" data-since="${runningTime._since}" title="Timer running"><svg viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" fill="none" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> <span class="card-timer-text">${this.formatElapsed(elapsed)}</span></span>` : '';
           return `
             <div class="card${unread ? ' has-unread' : ''}" data-id="${card.id}" onclick="App.openCard(${card.id})">
                 ${coverHtml}
@@ -7863,6 +7922,7 @@ $isGuestRequest = isset($_GET['guest']);
                     <span class="text-xs text-light text-nowrap ml-2 inline-flex items-center gap-1">${card.is_watching ? '<svg viewBox="0 0 24 24" width="12" height="12" stroke="var(--primary)" fill="none" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>' : ''}#${card.id}</span>
                 </div>
                 <div class="card-meta">
+                    ${timerHtml}
                     ${card.description ? '<span title="Has description">&#9776;</span>' : ''}
                     ${hasAtt ? '<span title="Has attachments">&#128206;</span>' : ''}
                     ${commentCount ? `<span title="${commentCount} comment${commentCount > 1 ? 's' : ''}">&#128172; ${commentCount}</span>` : ''}
@@ -8190,7 +8250,7 @@ $isGuestRequest = isset($_GET['guest']);
                 </div>
                 <div class="card-detail-actions-col">
                     ${watchBtn}
-                    ${!this.isGuest ? `<button class="btn btn-ghost btn-watch" onclick="App.toggleTimeEntries(${cardId})"><svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> <span id="time-total-${cardId}">${card.total_minutes ? this.formatMinutes(card.total_minutes) : '0m'}</span></button>` : ''}
+                    ${!this.isGuest ? `<button class="btn btn-ghost btn-watch${card.running_time ? ' card-timer-running' : ''}" onclick="App.toggleTimeEntries(${cardId})"><svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> <span id="time-total-${cardId}">${this.timeLabelHtml(card)}</span></button>` : ''}
                 </div>
             </div>
             <div id="time-section-${cardId}" class="hidden time-section">
@@ -8912,8 +8972,7 @@ $isGuestRequest = isset($_GET['guest']);
           this.api('list_time_entries', {
             card_id: cardId
           }).done(entries => {
-            const total = entries.reduce((s, e) => s + Number(e.minutes), 0);
-            $(`#time-total-${cardId}`).text(this.formatMinutes(total));
+            this.refreshTimeButton(cardId);
             if (!entries.length) {
               $(`#time-entries-${cardId}`).html('<p class="text-muted text-sm">No time entries yet.</p>');
               return;
@@ -9016,12 +9075,7 @@ $isGuestRequest = isset($_GET['guest']);
             $('#time-overnight').addClass('hidden');
             this.toast('Time entry saved.', 'success');
             this.loadTimeEntries(cardId);
-            this.api('list_time_entries', {
-              card_id: cardId
-            }).done(entries => {
-              const total = entries.reduce((s, e) => s + Number(e.minutes), 0);
-              $(`#time-total-${cardId}`).text(this.formatMinutes(total));
-            });
+            this.refreshBoard(() => this.refreshTimeButton(cardId));
           }).fail(xhr => {
             this.toast(xhr.responseJSON?.error || 'Failed to save time entry');
           });
@@ -9034,12 +9088,7 @@ $isGuestRequest = isset($_GET['guest']);
           }, 'POST').done(() => {
             this.toast('Timer ended.', 'success');
             this.loadTimeEntries(cardId);
-            this.api('list_time_entries', {
-              card_id: cardId
-            }).done(entries => {
-              const total = entries.reduce((s, e) => s + Number(e.minutes), 0);
-              $(`#time-total-${cardId}`).text(this.formatMinutes(total));
-            });
+            this.refreshBoard(() => this.refreshTimeButton(cardId));
           }).fail(xhr => {
             this.toast(xhr.responseJSON?.error || 'Failed to end timer');
           });
@@ -10049,7 +10098,7 @@ $isGuestRequest = isset($_GET['guest']);
             <div class="card-detail-section">
                 <h4>Time Tracking</h4>
                 <p class="text-base text">Open the time section from the stopwatch button on a card. Pick the date first, then the start and end times. An end time earlier than the start time counts on the next day: <strong>23:00 → 01:00</strong> is 2h, and the entry shows <strong>+1d</strong>.</p>
-                <p class="text-base text">Leave the end time empty to keep the timer running, then press <strong>End</strong> when you stop. The form stays open after you save, and the pencil icon on your entries lets you change the date, times, or note.</p>
+                <p class="text-base text">Leave the end time empty to keep the timer running, then press <strong>End</strong> when you stop. While it runs, the card shows a pulsing clock and the elapsed time, updated every second, and the stopwatch button inside the card shows the same live time. The form stays open after you save, and the pencil icon on your entries lets you change the date, times, or note.</p>
                 <p class="text-base text">Only the author, project owners, and admins can edit or delete an entry. Entries are locked 24 hours after they are finished.</p>
                 <p class="text-base text">Moving a card to another column stops its running timer automatically.</p>
             </div>
@@ -10455,6 +10504,54 @@ $isGuestRequest = isset($_GET['guest']);
                     let url = `?file=${encodeURIComponent(path)}`;
                     if (this.guestToken) url += `&guest=${encodeURIComponent(this.guestToken)}`;
                     return url;
+                  },
+
+                  startCardTimers() {
+                    if (this._cardTimerInterval) return;
+                    this._cardTimerInterval = setInterval(() => this.tickCardTimers(), 1000);
+                  },
+
+                  tickCardTimers() {
+                    $('.card-timer').each((_, el) => {
+                      const $el = $(el);
+                      const elapsed = Number($el.attr('data-elapsed') || 0);
+                      const since = Number($el.attr('data-since') || Date.now());
+                      const text = this.formatElapsed(elapsed + (Date.now() - since) / 1000);
+                      $el.find('.card-timer-text').text(text);
+                      $el.attr('title', `Timer running: ${text}`);
+                    });
+                  },
+
+                  cardElapsedSeconds(card) {
+                    const running = card.running_time;
+                    if (!running) return 0;
+                    if (running._since == null) running._since = Date.now();
+                    return running.elapsed_seconds + (Date.now() - running._since) / 1000;
+                  },
+
+                  timeLabelHtml(card) {
+                    const running = card.running_time;
+                    if (!running) return card.total_minutes ? this.formatMinutes(card.total_minutes) : '0m';
+                    const elapsed = this.cardElapsedSeconds(card);
+                    return `<span class="card-timer" data-elapsed="${running.elapsed_seconds}" data-since="${running._since}" title="Timer running"><span class="card-timer-text">${this.formatElapsed(elapsed)}</span></span>`;
+                  },
+
+                  refreshTimeButton(cardId) {
+                    const card = this.cards.find(c => c.id == cardId);
+                    const $total = $(`#time-total-${cardId}`);
+                    if (!card || !$total.length) return;
+                    $total.html(this.timeLabelHtml(card));
+                    const $btn = $total.closest('button');
+                    $btn.toggleClass('card-timer-running', !!card.running_time);
+                  },
+
+                  formatElapsed(seconds) {
+                    seconds = Math.max(0, Math.floor(seconds));
+                    const h = Math.floor(seconds / 3600);
+                    const m = Math.floor((seconds % 3600) / 60);
+                    const s = seconds % 60;
+                    const pad = n => String(n).padStart(2, '0');
+                    return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
                   },
 
                   formatMinutes(m) {
