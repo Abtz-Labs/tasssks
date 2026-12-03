@@ -1001,6 +1001,7 @@ if ($action) {
     // Tags
     'list_tags' => apiListTags(),
     'create_tag' => apiCreateTag(),
+    'update_tag' => apiUpdateTag(),
     'delete_tag' => apiDeleteTag(),
     'toggle_card_tag' => apiToggleCardTag(),
 
@@ -2226,6 +2227,29 @@ function apiCreateTag(): void
   }
 
   jsonResponse(['id' => $tagId]);
+}
+
+function apiUpdateTag(): void
+{
+  $input = getInput();
+  $id = (int) ($input['id'] ?? 0);
+  if (!$id) jsonResponse(['error' => 'Missing id'], 400);
+
+  requireAuth();
+
+  $db = getDb();
+  $tag = $db->prepare("SELECT name, color FROM tags WHERE id = ?");
+  $tag->execute([$id]);
+  $row = $tag->fetch();
+  if (!$row) jsonResponse(['error' => 'Not found'], 404);
+
+  $name = trim($input['name'] ?? $row['name']);
+  $color = trim((string) ($input['color'] ?? $row['color']));
+  if ($name === '') jsonResponse(['error' => 'Missing name'], 400);
+  if (!isValidColor($color)) jsonResponse(['error' => 'Invalid color'], 400);
+
+  $db->prepare("UPDATE tags SET name = ?, color = ? WHERE id = ?")->execute([$name, $color, $id]);
+  jsonResponse(['ok' => true]);
 }
 
 function apiDeleteTag(): void
@@ -4709,6 +4733,21 @@ $isGuestRequest = isset($_GET['guest']);
       line-height: 1;
     }
 
+    .tag-edit {
+      display: inline-flex;
+      align-items: center;
+      cursor: pointer;
+      opacity: 0.8;
+      margin-left: 6px;
+    }
+
+    .tag-sep {
+      width: 1px;
+      height: 10px;
+      background: rgba(255, 255, 255, 0.4);
+      margin: 0 2px;
+    }
+
     .tag-remove {
       display: inline-flex;
       align-items: center;
@@ -4720,6 +4759,7 @@ $isGuestRequest = isset($_GET['guest']);
     }
 
     .tag-delete:hover,
+    .tag-edit:hover,
     .tag-remove:hover {
       opacity: 1;
     }
@@ -9838,6 +9878,8 @@ $isGuestRequest = isset($_GET['guest']);
                     <div class="card-detail-section"><h4>Tags</h4>
                     <div class="card-tags mb-3">${this.tags.map(t => `
                         <span class="tag" style="background:${this.safeColor(t.color)}">${this.esc(t.name)}
+                            <span class="tag-edit" onclick="App.showEditTag(${t.id})" title="Edit tag"><svg viewBox="0 0 24 24" width="10" height="10" stroke="currentColor" fill="none" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></span>
+                            <span class="tag-sep"></span>
                             <span class="tag-delete" onclick="App.deleteTag(${t.id})">&times;</span>
                         </span>
                     `).join('') || '<em class="text-no-desc">No tags</em>'}</div>
@@ -10137,6 +10179,10 @@ $isGuestRequest = isset($_GET['guest']);
                 <p class="text-sm text-light mt-2">The first column has no menu, because it cannot be deleted.</p>
             </div>
             <div class="card-detail-section">
+                <h4>Tags</h4>
+                <p class="text-base text">Tags are shared across the project. Create or assign them from the <strong>+</strong> next to a card's tags. In <strong>Project Settings &gt; Tags</strong>, use the pencil icon to rename a tag or change its color: every card that carries the tag updates, and nothing is detached. The <strong>&times;</strong> deletes the tag from the project and removes it from every card.</p>
+            </div>
+            <div class="card-detail-section">
                 <h4>Scheduled Tasks (Cron)</h4>
                 <p class="text-base text mb-2">Set up two cron jobs to handle email notifications:</p>
                 <pre class="code-block"># Immediate notifications (every minute)
@@ -10280,6 +10326,42 @@ $isGuestRequest = isset($_GET['guest']);
         this.api('guest_unwatch', { project_id: this.currentProject.id, card_id: cardId }, 'POST').done(() => {
             this.refreshBoard(() => this.openCard(cardId));
         });
+    },
+
+    showEditTag(id) {
+        const tag = this.tags.find(t => t.id == id);
+        if (!tag) return;
+        const colors = ['#bf616a', '#d08770', '#ebcb8b', '#a3be8c', '#5e81ac', '#b48ead', '#88c0d0'];
+        if (!colors.includes(tag.color)) colors.push(tag.color);
+        this.openModal('Edit Tag', `
+            <div class="form-group"><label>Name</label><input type="text" id="edit-tag-name" value="${this.escAttr(tag.name)}"></div>
+            <div class="form-group"><label>Color</label>
+                <div class="tag-picker">
+                    ${colors.map(c => `<span class="tag-color-dot${c === tag.color ? ' selected' : ''}" style="background:${this.safeColor(c)}" onclick="App.selectTagColor(this,'${c}')"></span>`).join('')}
+                </div>
+            </div>
+            <input type="hidden" id="edit-tag-color" value="${this.escAttr(tag.color)}">
+        `, `
+            <button class="btn btn-ghost" onclick="App.showSettings('general')">Cancel</button>
+            <button class="btn btn-primary" onclick="App.updateTag(${tag.id})">Save</button>
+        `);
+        setTimeout(() => $('#edit-tag-name').focus(), 100);
+    },
+
+    updateTag(id) {
+        const name = $('#edit-tag-name').val().trim();
+        const color = $('#edit-tag-color').val();
+        if (!name) {
+            $('#edit-tag-name').focus();
+            return;
+        }
+        this.api('update_tag', { id, name, color }, 'POST').done(() => {
+            this.api('list_tags', { project_id: this.currentProject.id }).done(tags => {
+                this.tags = tags;
+                this.renderBoard();
+                this.showSettings('general');
+            });
+        }).fail(xhr => this.toast(xhr.responseJSON?.error || 'Failed to update tag'));
     },
 
     deleteTag(id) {

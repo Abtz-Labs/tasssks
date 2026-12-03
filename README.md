@@ -24,7 +24,7 @@ The entire application (backend logic, frontend markup, CSS, and JavaScript) liv
 - Keyboard shortcuts for common actions
 - Comments, with unread badges that clear when the comment thread is viewed
 - File attachments
-- Tags (global, color-coded)
+- Tags (global, color-coded, editable from project settings)
 - Watcher system (get notified about cards or entire projects)
 - Webhook integrations (Slack, Telegram, generic JSON)
 - Email notifications via SMTP (immediate or daily digest)
@@ -108,6 +108,10 @@ Attachments are limited to an allowlist: JPG, PNG, GIF, WebP, PDF, TXT, CSV,
 Markdown, Word/Excel/PowerPoint, OpenDocument, and ZIP. SVG and executable
 file types are rejected. Downloads are served through `index.php` with project
 authorization, not from a public upload URL.
+
+### Tags
+
+Tags are shared across the whole project. Create or assign them from a card's tag picker (`+` next to the tags). In **Project Settings → Tags**, use the pencil icon to rename a tag or change its color: every card that carries the tag updates, and nothing is detached. The `×` deletes the tag from the project and removes it from every card.
 
 Drag cards between columns or reorder them within a column. Drag columns to reorder them.
 

@@ -1941,6 +1941,48 @@ assert_eq(400, $r['status'], 'invalid column color rejected');
 $r = req('update_column', ['id' => $colId, 'color' => '#123456'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'valid column color accepted');
 
+// Editing a tag keeps its card assignments.
+$r = req('create_card', ['column_id' => $colId, 'title' => 'Tag edit card'], 'POST', $adminCsrf);
+$tagEditCardId = $r['body']['id'];
+$r = req('toggle_card_tag', ['card_id' => $tagEditCardId, 'tag_id' => $tagId], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'assign tag before editing');
+
+$r = req('update_tag', ['id' => $tagId, 'name' => 'Critical', 'color' => '#22c55e'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'update tag returns 200');
+$r = req('list_tags', ['project_id' => $adminProjectId], 'GET', '', $cookieFile);
+$editedTag = array_values(array_filter($r['body'], fn($t) => $t['id'] == $tagId))[0] ?? null;
+assert_eq('Critical', $editedTag['name'], 'tag name updated');
+assert_eq('#22c55e', $editedTag['color'], 'tag color updated');
+
+$r = req('list_cards', ['project_id' => $adminProjectId], 'GET', '', $cookieFile);
+$tagEditCard = array_values(array_filter($r['body'], fn($c) => $c['id'] == $tagEditCardId))[0] ?? null;
+$assignedTag = array_values(array_filter($tagEditCard['tags'], fn($t) => $t['id'] == $tagId))[0] ?? null;
+assert_true($assignedTag !== null, 'editing a tag keeps it assigned to cards');
+assert_eq('Critical', $assignedTag['name'], 'assigned card shows the updated tag name');
+assert_eq('#22c55e', $assignedTag['color'], 'assigned card shows the updated tag color');
+
+// Omitted fields keep their current value.
+$r = req('update_tag', ['id' => $tagId, 'color' => '#123456'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'partial tag update returns 200');
+$r = req('list_tags', ['project_id' => $adminProjectId], 'GET', '', $cookieFile);
+$editedTag = array_values(array_filter($r['body'], fn($t) => $t['id'] == $tagId))[0] ?? null;
+assert_eq('Critical', $editedTag['name'], 'partial update keeps the tag name');
+assert_eq('#123456', $editedTag['color'], 'partial update changes the tag color');
+
+$r = req('update_tag', ['id' => $tagId, 'name' => '', 'color' => '#123456'], 'POST', $adminCsrf);
+assert_eq(400, $r['status'], 'update tag without name fails');
+$r = req('update_tag', ['id' => $tagId, 'name' => 'X', 'color' => 'red" onmouseover="alert(1)'], 'POST', $adminCsrf);
+assert_eq(400, $r['status'], 'update tag with invalid color fails');
+$r = req('update_tag', ['id' => 99999, 'name' => 'Ghost', 'color' => '#123456'], 'POST', $adminCsrf);
+assert_eq(404, $r['status'], 'update missing tag returns 404');
+
+$noAuthTagCookie = tempnam(sys_get_temp_dir(), 'kanban_noauth_');
+$r = req('update_tag', ['id' => $tagId, 'name' => 'Nope', 'color' => '#123456'], 'POST', '', $noAuthTagCookie);
+assert_true(in_array($r['status'], [401, 403]), 'update tag requires authentication');
+@unlink($noAuthTagCookie);
+
+req('delete_card', ['id' => $tagEditCardId], 'POST', $adminCsrf);
+
 // Tags cannot be attached to a card in another project.
 $r = req('list_columns', ['project_id' => $memberProjectId]);
 $foreignTagCol = $r['body'][0]['id'] ?? 0;
@@ -2492,6 +2534,14 @@ assert_true(str_contains($source, 'data-card-ref='), 'card references carry a da
 assert_true(str_contains($source, '.card-ref-tooltip'), 'card reference tooltip style exists');
 assert_true(str_contains($source, 'function _showCardRefTooltip'), 'card reference tooltip has a show helper');
 assert_true(str_contains($source, 'link.contains(e.relatedTarget)'), 'tooltip hides only when leaving the link');
+
+// Tags are editable from Project Settings.
+assert_true(str_contains($source, "'update_tag' => apiUpdateTag()"), 'update_tag route registered');
+assert_true(str_contains($source, 'function apiUpdateTag'), 'apiUpdateTag function defined');
+assert_true(str_contains($source, 'showEditTag(id)'), 'tag edit modal exists');
+assert_true(str_contains($source, 'updateTag(id)'), 'tag update handler exists');
+assert_true(str_contains($source, 'App.showEditTag('), 'settings tag list exposes the edit action');
+assert_true(str_contains($source, '.tag-sep'), 'tag edit/delete separator style exists');
 
 // apply_update requires admin (unauthenticated returns 403)
 $noAuthCookie2 = tempnam(sys_get_temp_dir(), 'kanban_noauth_');
