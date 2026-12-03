@@ -2487,6 +2487,12 @@ assert_true(str_contains($source, 'cardElapsedSeconds(card)'), 'running timers u
 assert_true(str_contains($source, 'runningTime._since'), 'board timer stores the shared anchor');
 assert_true(str_contains($source, 'running._since'), 'modal tracking button uses the shared anchor');
 
+// Hovering a #card reference shows the referred card title.
+assert_true(str_contains($source, 'data-card-ref='), 'card references carry a data-card-ref hook');
+assert_true(str_contains($source, '.card-ref-tooltip'), 'card reference tooltip style exists');
+assert_true(str_contains($source, 'function _showCardRefTooltip'), 'card reference tooltip has a show helper');
+assert_true(str_contains($source, 'link.contains(e.relatedTarget)'), 'tooltip hides only when leaving the link');
+
 // apply_update requires admin (unauthenticated returns 403)
 $noAuthCookie2 = tempnam(sys_get_temp_dir(), 'kanban_noauth_');
 $r = req('apply_update', [], 'POST', '', $noAuthCookie2);

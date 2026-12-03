@@ -4381,6 +4381,29 @@ $isGuestRequest = isset($_GET['guest']);
       white-space: nowrap;
     }
 
+    .card-ref-tooltip {
+      position: fixed;
+      z-index: 1500;
+      max-width: 320px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      box-shadow: var(--shadow-md);
+      color: var(--text);
+      font-size: 12px;
+      line-height: 1.4;
+      pointer-events: none;
+      opacity: 0;
+      transform: translateY(2px);
+      transition: opacity 100ms ease, transform 100ms ease;
+    }
+
+    .card-ref-tooltip.visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+
     /* Inline field (input + button same height, no gap) */
     .field-addons {
       display: flex;
@@ -7080,8 +7103,52 @@ $isGuestRequest = isset($_GET['guest']);
     }
 
     function linkCardRefs(html, projectId) {
-      return html.replace(/#(\d+)/g, `<a href="#project/${projectId}/card/$1" onclick="event.preventDefault();App.openCard($1)">#$1</a>`);
+      return html.replace(/#(\d+)/g, `<a href="#project/${projectId}/card/$1" class="card-ref" data-card-ref="$1" onclick="event.preventDefault();App.openCard($1)">#$1</a>`);
     }
+
+    let _cardRefTooltip = null;
+
+    function _showCardRefTooltip(link) {
+      const id = link.dataset.cardRef;
+      const card = (App.cards || []).find(c => String(c.id) === String(id));
+      if (!card) return;
+      if (!_cardRefTooltip) {
+        _cardRefTooltip = document.createElement('div');
+        _cardRefTooltip.className = 'card-ref-tooltip';
+        document.body.appendChild(_cardRefTooltip);
+      }
+      _cardRefTooltip.textContent = card.title || `#${id}`;
+      _cardRefTooltip.classList.add('visible');
+
+      const rect = link.getBoundingClientRect();
+      const tip = _cardRefTooltip.getBoundingClientRect();
+      const margin = 8;
+      let left = rect.left + rect.width / 2 - tip.width / 2;
+      let top = rect.top - tip.height - 6;
+      if (top < margin) top = rect.bottom + 6;
+      left = Math.max(margin, Math.min(left, window.innerWidth - tip.width - margin));
+      top = Math.min(top, window.innerHeight - tip.height - margin);
+      _cardRefTooltip.style.left = `${left}px`;
+      _cardRefTooltip.style.top = `${top}px`;
+    }
+
+    function _hideCardRefTooltip() {
+      if (_cardRefTooltip) _cardRefTooltip.classList.remove('visible');
+    }
+
+    document.addEventListener('mouseover', e => {
+      const link = e.target.closest?.('a[data-card-ref]');
+      if (link) _showCardRefTooltip(link);
+      else _hideCardRefTooltip();
+    });
+    document.addEventListener('mouseout', e => {
+      const link = e.target.closest?.('a[data-card-ref]');
+      if (link && !link.contains(e.relatedTarget)) _hideCardRefTooltip();
+    });
+    document.addEventListener('click', e => {
+      if (e.target.closest?.('a[data-card-ref]')) _hideCardRefTooltip();
+    });
+    window.addEventListener('scroll', _hideCardRefTooltip, true);
 
     const TEXT_REPLACEMENTS = {
       ':check:': '\u2705',
@@ -10094,6 +10161,10 @@ $isGuestRequest = isset($_GET['guest']);
             <div class="card-detail-section">
                 <h4>Watching</h4>
                 <p class="text-base text">Click <strong>Watch</strong> on a card to receive notifications when someone comments or updates it. You automatically watch cards you create or comment on.</p>
+            </div>
+            <div class="card-detail-section">
+                <h4>Card References</h4>
+                <p class="text-base text">Type <strong>#123</strong> in a card description to link to card 123 on the same board. Click the link to open it, or hover it to preview its title without leaving the current card.</p>
             </div>
             <div class="card-detail-section">
                 <h4>Time Tracking</h4>

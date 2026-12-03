@@ -18,6 +18,7 @@ The entire application (backend logic, frontend markup, CSS, and JavaScript) liv
 - Team management with roles (admin and member)
 - Guest access via shareable token links
 - WYSIWYG editor with markdown shortcuts and paste-over-selection link creation for card descriptions and comments
+- Card references (`#123`) that open the card, with a hover tooltip showing the referred card title
 - Typographic shortcuts, ligatures, e.g.: `:check:` becomes ✅, `->` becomes →, etc.
 - Fuzzy search across cards (title and description)
 - Keyboard shortcuts for common actions
