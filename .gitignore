@@ -4,8 +4,9 @@
 *.sqlite-*
 *.db
 
-# Development server PID file
+# Development server PID and log files
 .server.pid
+.server.log
 
 # Misc
 uploads/

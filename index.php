@@ -440,7 +440,22 @@ function migrateDatabase(PDO $db): void
     }
   }
 
-  $db->exec('PRAGMA user_version = 13');
+  // Version 13 → 14: guest email OTP login
+  if ($version < 14) {
+    $db->exec("CREATE TABLE IF NOT EXISTS guest_otp_codes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT NOT NULL,
+            code_hash TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            used INTEGER NOT NULL DEFAULT 0,
+            ip TEXT NOT NULL DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now'))
+        )");
+    $db->exec("CREATE INDEX IF NOT EXISTS idx_guest_otp_email ON guest_otp_codes(email, created_at)");
+  }
+
+  $db->exec('PRAGMA user_version = 14');
 }
 
 // ============================================================================
@@ -641,24 +656,60 @@ function isAdmin(): bool
   return $user && $user['role'] === 'admin';
 }
 
-function isGuest(string $projectId): bool
+function getGuestSessionEmail(): ?string
 {
-  $token = $_GET['guest'] ?? $_SESSION['guest_token'] ?? null;
-  if (!$token) return false;
-  $db = getDb();
-  $stmt = $db->prepare("SELECT id FROM guests WHERE project_id = ? AND token = ?");
-  $stmt->execute([$projectId, $token]);
-  return (bool) $stmt->fetch();
+  $email = $_SESSION['guest_email'] ?? null;
+  if (!$email) return null;
+  $email = strtolower(trim((string) $email));
+  return $email !== '' ? $email : null;
 }
 
 function getGuestInfo(string $projectId): ?array
 {
-  $token = $_GET['guest'] ?? $_SESSION['guest_token'] ?? null;
-  if (!$token) return null;
+  $email = getGuestSessionEmail();
+  if (!$email) return null;
   $db = getDb();
-  $stmt = $db->prepare("SELECT * FROM guests WHERE project_id = ? AND token = ?");
-  $stmt->execute([$projectId, $token]);
+  $stmt = $db->prepare("SELECT * FROM guests WHERE project_id = ? AND lower(email) = ? ORDER BY id DESC LIMIT 1");
+  $stmt->execute([$projectId, $email]);
   return $stmt->fetch() ?: null;
+}
+
+function isGuest(string $projectId): bool
+{
+  return getGuestInfo($projectId) !== null;
+}
+
+function getGuestProjects(string $email): array
+{
+  $email = strtolower(trim($email));
+  if ($email === '') return [];
+
+  $db = getDb();
+  $stmt = $db->prepare("
+        SELECT p.id, p.name, p.slug, p.created_at, p.guest_can_create_cards,
+               p.guest_can_sort_cards, p.guest_can_view_time,
+               g.name AS guest_name, g.timezone AS guest_timezone
+        FROM guests g
+        JOIN projects p ON g.project_id = p.id
+        WHERE lower(g.email) = ?
+        ORDER BY p.position ASC, p.created_at DESC, g.id DESC
+    ");
+  $stmt->execute([$email]);
+
+  $projects = [];
+  $seen = [];
+  foreach ($stmt->fetchAll() as $row) {
+    if (isset($seen[$row['id']])) continue;
+    $seen[$row['id']] = true;
+    $row['guest_can_create_cards'] = (int) $row['guest_can_create_cards'];
+    $row['guest_can_sort_cards'] = (int) $row['guest_can_sort_cards'];
+    $row['guest_can_view_time'] = (int) $row['guest_can_view_time'];
+    $row['guest_has_email'] = true;
+    $row['timezone'] = $row['guest_timezone'] ?? '';
+    unset($row['guest_timezone']);
+    $projects[] = $row;
+  }
+  return $projects;
 }
 
 function isProjectOwner(string $projectId): bool
@@ -967,7 +1018,7 @@ if (str_starts_with($authHeader, 'Bearer ')) {
 }
 
 if ($action) {
-  if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$_tokenAuth && !in_array($action, ['auth_login', 'auth_setup'])) {
+  if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$_tokenAuth && !in_array($action, ['auth_login', 'auth_setup', 'guest_otp_request', 'guest_otp_verify'])) {
     verifyCsrf();
   }
   match ($action) {
@@ -1039,6 +1090,8 @@ if ($action) {
     'delete_attachment' => apiDeleteAttachment(),
 
     // Guests
+    'guest_otp_request' => apiGuestOtpRequest(),
+    'guest_otp_verify' => apiGuestOtpVerify(),
     'list_guests' => apiListGuests(),
     'create_guest' => apiCreateGuest(),
     'update_guest' => apiUpdateGuest(),
@@ -1113,10 +1166,22 @@ function apiAuthStatus(): void
     }
   }
 
+  $guestEmail = getGuestSessionEmail();
+  $guestProjects = $guestEmail ? getGuestProjects($guestEmail) : [];
+  if ($guestEmail && !$guestProjects) {
+    unset($_SESSION['guest_email']);
+    $guestEmail = null;
+  }
+  $smtp = getSmtpSettings();
+
   jsonResponse([
     'needs_setup' => needsSetup(),
     'authenticated' => $user !== null,
     'user' => $user,
+    'guest_authenticated' => $guestEmail !== null,
+    'guest_name' => $guestProjects[0]['guest_name'] ?? null,
+    'guest_projects' => $guestProjects,
+    'guest_login_enabled' => !empty($smtp['smtp_host']) || isDevOtpEnabled(),
     'app_name' => ($appNameRow && $appNameRow['value']) ? $appNameRow['value'] : APP_NAME,
     'locale' => ($localeRow && $localeRow['value']) ? $localeRow['value'] : 'en',
     'csrf_token' => $_SESSION['csrf_token'] ?? '',
@@ -1271,6 +1336,7 @@ function apiAuthLogin(): void
   }
 
   clearAttempts($email);
+  unset($_SESSION['guest_email']);
   session_regenerate_id(true);
   $_SESSION['user_id'] = (int) $user['id'];
   $_SESSION['session_version'] = $sessionVersion ?? (int) $user['session_version'];
@@ -1646,41 +1712,34 @@ function apiListProjects(): void
 
 function apiGuestProjectInfo(): void
 {
-  $token = $_GET['token'] ?? '';
-  if (!$token) jsonResponse(['error' => 'Missing token'], 400);
+  $projectId = trim($_GET['project_id'] ?? '');
+  if (!$projectId) jsonResponse(['error' => 'Missing project_id'], 400);
 
-  $db = getDb();
-  $stmt = $db->prepare("SELECT p.id, p.name, p.slug, p.guest_can_create_cards, p.guest_can_sort_cards, p.guest_can_view_time, g.name as guest_name, g.email as guest_email, g.timezone as guest_timezone FROM guests g JOIN projects p ON g.project_id = p.id WHERE g.token = ?");
-  $stmt->execute([$token]);
-  $row = $stmt->fetch();
-  if (!$row) jsonResponse(['error' => 'Invalid token'], 404);
-  $row['guest_can_create_cards'] = (int) $row['guest_can_create_cards'];
-  $row['guest_can_sort_cards'] = (int) $row['guest_can_sort_cards'];
-  $row['guest_can_view_time'] = (int) $row['guest_can_view_time'];
-  $row['guest_has_email'] = !empty($row['guest_email']);
-  $row['timezone'] = $row['guest_timezone'] ?? '';
-  unset($row['guest_email'], $row['guest_timezone']);
-  jsonResponse($row);
+  $email = getGuestSessionEmail();
+  if (!$email) jsonResponse(['error' => 'Unauthorized'], 401);
+
+  foreach (getGuestProjects($email) as $project) {
+    if ($project['id'] === $projectId) {
+      jsonResponse($project);
+    }
+  }
+  jsonResponse(['error' => 'Forbidden'], 403);
 }
 
 function apiGuestSetTimezone(): void
 {
   $input = getInput();
-  $token = trim($input['token'] ?? ($_GET['guest'] ?? ''));
   $timezone = trim((string) ($input['timezone'] ?? ''));
 
-  if (!$token) jsonResponse(['error' => 'Missing token'], 400);
+  $email = getGuestSessionEmail();
+  if (!$email) jsonResponse(['error' => 'Unauthorized'], 401);
   if ($timezone !== '' && !isValidTimezoneName($timezone)) {
     jsonResponse(['error' => 'Invalid timezone'], 400);
   }
 
   $db = getDb();
-  $stmt = $db->prepare("UPDATE guests SET timezone = ? WHERE token = ?");
-  $stmt->execute([$timezone, $token]);
-
-  $check = $db->prepare("SELECT 1 FROM guests WHERE token = ?");
-  $check->execute([$token]);
-  if (!$check->fetch()) jsonResponse(['error' => 'Invalid token'], 404);
+  $stmt = $db->prepare("UPDATE guests SET timezone = ? WHERE lower(email) = ?");
+  $stmt->execute([$timezone, $email]);
 
   jsonResponse(['ok' => true]);
 }
@@ -2625,6 +2684,125 @@ function apiDeleteAttachment(): void
 // API: GUESTS
 // ============================================================================
 
+function apiGuestOtpRequest(): void
+{
+  $input = getInput();
+  $email = strtolower(trim($input['email'] ?? ''));
+
+  if (!$email || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+    jsonResponse(['error' => 'Valid email required'], 400);
+  }
+
+  $smtp = getSmtpSettings();
+  $devOtp = isDevOtpEnabled();
+  if (!$smtp['smtp_host'] && !$devOtp) {
+    jsonResponse(['error' => 'Email login is not configured'], 503);
+  }
+
+  $db = getDb();
+  $db->prepare("DELETE FROM guest_otp_codes WHERE created_at < datetime('now', '-1 day')")->execute();
+
+  $stmt = $db->prepare("SELECT COUNT(*) FROM guest_otp_codes WHERE lower(email) = ? AND created_at > datetime('now', '-15 minutes')");
+  $stmt->execute([$email]);
+  if ((int) $stmt->fetchColumn() >= 5) {
+    jsonResponse(['error' => 'Too many requests. Try again later.'], 429);
+  }
+
+  $ip = getClientIp();
+  $stmt = $db->prepare("SELECT COUNT(*) FROM guest_otp_codes WHERE ip = ? AND created_at > datetime('now', '-15 minutes')");
+  $stmt->execute([$ip]);
+  if ((int) $stmt->fetchColumn() >= 50) {
+    jsonResponse(['error' => 'Too many requests. Try again later.'], 429);
+  }
+
+  // Store a code for every request, so the rate limit never reveals whether
+  // an email belongs to a guest.
+  $code = str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+  $db->prepare("UPDATE guest_otp_codes SET used = 1 WHERE lower(email) = ?")->execute([$email]);
+  $db->prepare("INSERT INTO guest_otp_codes (email, code_hash, expires_at, ip) VALUES (?, ?, datetime('now', '+10 minutes'), ?)")
+    ->execute([$email, password_hash($code, PASSWORD_DEFAULT), $ip]);
+
+  $stmt = $db->prepare("
+        SELECT p.name
+        FROM guests g
+        JOIN projects p ON g.project_id = p.id
+        WHERE lower(g.email) = ?
+        ORDER BY p.position ASC, p.created_at DESC
+    ");
+  $stmt->execute([$email]);
+  $projectNames = array_unique($stmt->fetchAll(PDO::FETCH_COLUMN));
+
+  if ($projectNames) {
+    if ($smtp['smtp_host']) {
+      $body = "Your Tasssks login code is: $code\n\n";
+      $body .= "This code expires in 10 minutes and can be used once.\n\n";
+      $body .= "Boards: " . implode(', ', $projectNames) . "\n\n";
+      $body .= "If you did not request this code, you can ignore this email.";
+
+      $result = sendSmtpEmail($smtp, $email, 'Tasssks - Guest login code', $body);
+      if ($result !== true) {
+        error_log("Guest OTP email failed for $email: $result");
+      }
+    }
+    if ($devOtp) {
+      logDevOtp($email, $code);
+    }
+  }
+
+  jsonResponse(['ok' => true]);
+}
+
+function apiGuestOtpVerify(): void
+{
+  $input = getInput();
+  $email = strtolower(trim($input['email'] ?? ''));
+  $code = preg_replace('/\D/', '', (string) ($input['code'] ?? ''));
+
+  if (!$email || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($code) !== 6) {
+    jsonResponse(['error' => 'Invalid or expired code'], 400);
+  }
+
+  checkRateLimit($email);
+
+  $projects = getGuestProjects($email);
+  if (!$projects) {
+    recordFailedAttempt($email);
+    jsonResponse(['error' => 'Invalid or expired code'], 403);
+  }
+
+  $db = getDb();
+  $stmt = $db->prepare("SELECT * FROM guest_otp_codes WHERE lower(email) = ? AND used = 0 AND expires_at > datetime('now') ORDER BY id DESC LIMIT 1");
+  $stmt->execute([$email]);
+  $row = $stmt->fetch();
+
+  if (!$row || !password_verify($code, $row['code_hash'])) {
+    if ($row) {
+      $attempts = (int) $row['attempts'] + 1;
+      $db->prepare("UPDATE guest_otp_codes SET attempts = ?, used = ? WHERE id = ?")
+        ->execute([$attempts, $attempts >= 5 ? 1 : 0, $row['id']]);
+    }
+    recordFailedAttempt($email);
+    jsonResponse(['error' => 'Invalid or expired code'], 403);
+  }
+
+  // A successful login resets the per-email request counter, so normal repeat
+  // logins are not treated as abuse. The per-IP limit still applies.
+  $db->prepare("DELETE FROM guest_otp_codes WHERE lower(email) = ?")->execute([$email]);
+  clearAttempts($email);
+
+  session_regenerate_id(true);
+  unset($_SESSION['user_id'], $_SESSION['session_version'], $_SESSION['password_reset_required'], $_SESSION['password_reset_user_id']);
+  $_SESSION['guest_email'] = $email;
+  $_SESSION['csrf_token'] = bin2hex(random_bytes(16));
+
+  jsonResponse([
+    'ok' => true,
+    'csrf_token' => $_SESSION['csrf_token'],
+    'guest_name' => $projects[0]['guest_name'] ?? 'Guest',
+    'projects' => $projects,
+  ]);
+}
+
 function apiListGuests(): void
 {
   $projectId = $_GET['project_id'] ?? '';
@@ -2632,7 +2810,7 @@ function apiListGuests(): void
   requireOwner($projectId);
 
   $db = getDb();
-  $stmt = $db->prepare("SELECT * FROM guests WHERE project_id = ? ORDER BY created_at DESC");
+  $stmt = $db->prepare("SELECT id, project_id, name, email, can_comment, timezone, created_at FROM guests WHERE project_id = ? ORDER BY created_at DESC");
   $stmt->execute([$projectId]);
   jsonResponse($stmt->fetchAll());
 }
@@ -2646,15 +2824,15 @@ function apiCreateGuest(): void
   $email = trim($input['email'] ?? '');
 
   if (!$projectId || !$name) jsonResponse(['error' => 'Missing fields'], 400);
-  if ($email && !filter_var($email, FILTER_VALIDATE_EMAIL)) jsonResponse(['error' => 'Invalid email'], 400);
+  if (!$email) jsonResponse(['error' => 'Email is required'], 400);
+  if (!filter_var($email, FILTER_VALIDATE_EMAIL)) jsonResponse(['error' => 'Invalid email'], 400);
   requireOwner($projectId);
 
-  $token = generateToken();
   $db = getDb();
   $stmt = $db->prepare("INSERT INTO guests (project_id, token, name, can_comment, email) VALUES (?, ?, ?, ?, ?)");
-  $stmt->execute([$projectId, $token, $name, $canComment, $email]);
+  $stmt->execute([$projectId, generateToken(), $name, $canComment, $email]);
 
-  jsonResponse(['id' => (int) $db->lastInsertId(), 'token' => $token]);
+  jsonResponse(['id' => (int) $db->lastInsertId()]);
 }
 
 function apiUpdateGuest(): void
@@ -2664,12 +2842,16 @@ function apiUpdateGuest(): void
   if (!$id) jsonResponse(['error' => 'Missing id'], 400);
 
   $db = getDb();
-  $guest = $db->prepare("SELECT project_id FROM guests WHERE id = ?");
+  $guest = $db->prepare("SELECT project_id, email FROM guests WHERE id = ?");
   $guest->execute([$id]);
   $row = $guest->fetch();
   if (!$row) jsonResponse(['error' => 'Not found'], 404);
 
   requireOwner($row['project_id']);
+
+  if (!isset($input['email']) && trim((string) $row['email']) === '') {
+    jsonResponse(['error' => 'Email is required'], 400);
+  }
 
   $fields = [];
   $params = [];
@@ -2681,7 +2863,8 @@ function apiUpdateGuest(): void
   }
   if (isset($input['email'])) {
     $email = trim($input['email']);
-    if ($email && !filter_var($email, FILTER_VALIDATE_EMAIL)) jsonResponse(['error' => 'Invalid email'], 400);
+    if (!$email) jsonResponse(['error' => 'Email is required'], 400);
+    if (!filter_var($email, FILTER_VALIDATE_EMAIL)) jsonResponse(['error' => 'Invalid email'], 400);
     $fields[] = 'email = ?';
     $params[] = $email;
   }
@@ -2704,7 +2887,7 @@ function apiDeleteGuest(): void
   if (!$id) jsonResponse(['error' => 'Missing id'], 400);
 
   $db = getDb();
-  $guest = $db->prepare("SELECT project_id FROM guests WHERE id = ?");
+  $guest = $db->prepare("SELECT project_id, email FROM guests WHERE id = ?");
   $guest->execute([$id]);
   $row = $guest->fetch();
   if (!$row) jsonResponse(['error' => 'Not found'], 404);
@@ -2712,6 +2895,15 @@ function apiDeleteGuest(): void
   requireOwner($row['project_id']);
 
   $db->prepare("DELETE FROM guests WHERE id = ?")->execute([$id]);
+
+  $email = strtolower(trim((string) $row['email']));
+  if ($email !== '') {
+    $remaining = $db->prepare("SELECT 1 FROM guests WHERE lower(email) = ? LIMIT 1");
+    $remaining->execute([$email]);
+    if (!$remaining->fetch()) {
+      $db->prepare("DELETE FROM guest_otp_codes WHERE lower(email) = ?")->execute([$email]);
+    }
+  }
   jsonResponse(['ok' => true]);
 }
 
@@ -2764,18 +2956,22 @@ function apiGuestWatchStatus(): void
 
   $guest = getGuestInfo($projectId);
   if (!$guest || empty($guest['email'])) {
-    jsonResponse(['watching' => false]);
+    jsonResponse(['watching' => false, 'count' => 0]);
   }
 
   $db = getDb();
   if ($cardId) {
     $stmt = $db->prepare("SELECT 1 FROM guest_watchers WHERE guest_id = ? AND project_id = ? AND card_id = ?");
     $stmt->execute([$guest['id'], $projectId, $cardId]);
+    $countStmt = $db->prepare("SELECT (SELECT COUNT(*) FROM watchers WHERE project_id = ? AND card_id = ?) + (SELECT COUNT(*) FROM guest_watchers WHERE project_id = ? AND card_id = ?)");
+    $countStmt->execute([$projectId, $cardId, $projectId, $cardId]);
   } else {
     $stmt = $db->prepare("SELECT 1 FROM guest_watchers WHERE guest_id = ? AND project_id = ? AND card_id IS NULL");
     $stmt->execute([$guest['id'], $projectId]);
+    $countStmt = $db->prepare("SELECT (SELECT COUNT(*) FROM watchers WHERE project_id = ? AND card_id IS NULL) + (SELECT COUNT(*) FROM guest_watchers WHERE project_id = ? AND card_id IS NULL)");
+    $countStmt->execute([$projectId, $projectId]);
   }
-  jsonResponse(['watching' => (bool) $stmt->fetch()]);
+  jsonResponse(['watching' => (bool) $stmt->fetch(), 'count' => (int) $countStmt->fetchColumn()]);
 }
 
 // ============================================================================
@@ -3034,6 +3230,21 @@ function apiUpdateNotificationSettings(): void
 // ============================================================================
 // API: SMTP SETTINGS
 // ============================================================================
+
+function isDevOtpEnabled(): bool
+{
+  return getenv('TASSSKS_DEV_OTP_LOG') === '1';
+}
+
+function logDevOtp(string $email, string $code): void
+{
+  $bar = str_repeat('=', 64);
+  $message = "[Tasssks dev] Guest OTP for $email: $code";
+  if (defined('STDERR') && @stream_isatty(STDERR)) {
+    $message = "\033[1;33m$message\033[0m";
+  }
+  error_log("$bar\n$message\n$bar");
+}
 
 function getSmtpSettings(): array
 {
@@ -3984,7 +4195,6 @@ if (isset($_GET['file'])) {
 // FRONTEND
 // ============================================================================
 
-$isGuestRequest = isset($_GET['guest']);
 ?>
 
 <!DOCTYPE html>
@@ -6891,13 +7101,13 @@ $isGuestRequest = isset($_GET['guest']);
   <!-- Header -->
   <div class="header">
     <div class="header-brand">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" onclick="if(!App.isGuest) App.showProjects()" class="cursor-pointer">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" onclick="App.showProjects()" class="cursor-pointer">
         <rect x="3" y="3" width="7" height="7" rx="1" />
         <rect x="14" y="3" width="7" height="7" rx="1" />
         <rect x="3" y="14" width="7" height="7" rx="1" />
         <rect x="14" y="14" width="7" height="7" rx="1" />
       </svg>
-      <span id="header-brand-name" onclick="if(!App.isGuest) App.showProjects()" class="cursor-pointer"><?= APP_NAME ?></span>
+      <span id="header-brand-name" onclick="App.showProjects()" class="cursor-pointer"><?= APP_NAME ?></span>
       <span class="breadcrumb" id="breadcrumb"></span>
     </div>
     <div class="header-nav">
@@ -6941,15 +7151,38 @@ $isGuestRequest = isset($_GET['guest']);
           <rect x="3" y="14" width="7" height="7" rx="1" />
           <rect x="14" y="14" width="7" height="7" rx="1" />
         </svg> <span id="login-brand"><?= APP_NAME ?></span></h1>
-      <form onsubmit="event.preventDefault();App.login()">
-        <div class="form-group">
-          <input type="text" id="login-email" placeholder="Email" autocomplete="email">
-        </div>
-        <div class="form-group">
-          <input type="password" id="login-password" placeholder="Password or recovery key" autocomplete="current-password">
-        </div>
-        <button type="submit" class="btn btn-primary w-full">Sign In</button>
-      </form>
+      <div id="login-user-form">
+        <form onsubmit="event.preventDefault();App.login()">
+          <div class="form-group">
+            <input type="text" id="login-email" placeholder="Email" autocomplete="email">
+          </div>
+          <div class="form-group">
+            <input type="password" id="login-password" placeholder="Password or recovery key" autocomplete="current-password">
+          </div>
+          <button type="submit" class="btn btn-primary w-full">Sign In</button>
+        </form>
+        <button type="button" id="guest-login-link" class="btn btn-ghost btn-sm mt-4 hidden" onclick="App.showGuestLogin()">Guest? Sign in with email code</button>
+      </div>
+      <div id="login-guest-form" class="hidden">
+        <form id="guest-email-form" onsubmit="event.preventDefault();App.requestGuestCode()">
+          <div class="form-group">
+            <input type="email" id="guest-login-email" placeholder="Your invited email" autocomplete="email">
+          </div>
+          <button type="submit" class="btn btn-primary w-full">Email me a code</button>
+        </form>
+        <form id="guest-code-form" class="hidden" onsubmit="event.preventDefault();App.verifyGuestCode()">
+          <div class="form-group">
+            <input type="text" id="guest-login-code" placeholder="6-digit code" inputmode="numeric" maxlength="6" autocomplete="one-time-code">
+          </div>
+          <div class="flex gap-2">
+            <button type="button" class="btn btn-ghost flex-1" onclick="App.cancelGuestCode()">Cancel</button>
+            <button type="button" class="btn btn-ghost flex-1" onclick="App.resendGuestCode()">Resend code</button>
+            <button type="submit" class="btn btn-primary flex-1">Sign In</button>
+          </div>
+        </form>
+        <p id="guest-login-msg" class="hidden text-base mt-3"></p>
+        <button type="button" class="btn btn-ghost btn-sm mt-4" onclick="App.showTeamLogin()">Back to Team Sign In</button>
+      </div>
       <p id="login-error" class="hidden text-danger mt-3 text-base"></p>
     </div>
   </div>
@@ -6958,7 +7191,7 @@ $isGuestRequest = isset($_GET['guest']);
   <div id="view-unauthorized" class="projects-view hidden">
     <div class="auth-container text-center">
       <h1 class="mb-3">Unauthorized</h1>
-      <p class="text-muted">You need a valid guest link to access this board.</p>
+      <p class="text-muted">Sign in with your invited email to access this board.</p>
     </div>
   </div>
 
@@ -6973,7 +7206,7 @@ $isGuestRequest = isset($_GET['guest']);
           </svg></span>
         <input type="text" id="project-search" placeholder="Search projects..." oninput="App.searchProjects(this.value)">
       </div>
-      <button class="btn btn-primary" onclick="App.showNewProjectModal()">+ New Project</button>
+      <button id="new-project-btn" class="btn btn-primary" onclick="App.showNewProjectModal()">+ New Project</button>
     </div>
     <div id="projects-list"></div>
   </div>
@@ -7369,8 +7602,8 @@ $isGuestRequest = isset($_GET['guest']);
         cards: [],
         tags: [],
         isGuest: false,
-        guestToken: null,
         guestName: '',
+        guestLoginEnabled: false,
         user: null,
         timezone: '',
         unreadCounts: {},
@@ -7383,8 +7616,6 @@ $isGuestRequest = isset($_GET['guest']);
 
         init() {
           this._updateThemeIcon();
-          const params = new URLSearchParams(window.location.search);
-          this.guestToken = params.get('guest');
 
           window.addEventListener('hashchange', () => {
             if (!this._navigating) this.handleRoute();
@@ -7408,67 +7639,149 @@ $isGuestRequest = isset($_GET['guest']);
             }
           });
 
-          if (this.guestToken) {
-            this.isGuest = true;
-            this.api('guest_project_info', {
-              token: this.guestToken
-            }).done(project => {
-              this.guestName = project.guest_name || 'Guest';
-              this.currentProject = project;
-              this.projects = [project];
-              this.timezone = project.timezone || '';
-              const detectedTimezone = this.detectTimezone();
-              if (!project.timezone && detectedTimezone) {
-                this.api('guest_set_timezone', {
-                  token: this.guestToken,
-                  timezone: detectedTimezone
-                }, 'POST').done(() => {
-                  this.timezone = detectedTimezone;
-                });
+          this.api('auth_status').done(status => {
+            this.appName = status.app_name || '<?= APP_NAME ?>';
+            this.locale = status.locale || 'en';
+            this.updateBrand();
+            this.appVersion = status.version || '<?= APP_VERSION ?>';
+            this.updateAvailable = status.update_available || false;
+            if (status.needs_setup) {
+              $('#view-setup').removeClass('hidden');
+              setTimeout(() => $('#setup-name').focus(), 100);
+            } else if (status.authenticated) {
+              this.user = status.user;
+              this.timezone = status.user.timezone || '';
+              this.handleRoute();
+              // Auto-check for updates (fire-and-forget, admin only)
+              if (this.user.role === 'admin') {
+                setTimeout(() => {
+                  this.api('check_update').done(res => {
+                    this.updateAvailable = res.update_available;
+                    this.appVersion = res.current_version;
+                    this._updateSettingsBadge();
+                    this._showUpdateToast();
+                  });
+                }, 2000);
               }
-              this.api('list_columns', {
-                project_id: project.id
-              }).done(columns => {
-                this.columns = columns;
-                this.loadBoard(project.id);
-              });
-            }).fail(() => {
-              $('#view-unauthorized').removeClass('hidden');
+            } else if (status.guest_authenticated) {
+              this.isGuest = true;
+              this.guestName = status.guest_name || 'Guest';
+              this.projects = status.guest_projects || [];
+              this._enterGuestSession();
+            } else {
+              this.guestLoginEnabled = !!status.guest_login_enabled;
+              if (this.guestLoginEnabled) $('#guest-login-link').removeClass('hidden');
+              this._loginRedirect = window.location.hash || '';
+              $('#login-brand').text(this.appName);
+              $('#view-login').removeClass('hidden');
+              const savedEmail = localStorage.getItem('kanban_email') || '';
+              $('#login-email').val(savedEmail);
+              setTimeout(() => $(savedEmail ? '#login-password' : '#login-email').focus(), 100);
+            }
+          });
+        },
+
+        _resetGuestLoginForm() {
+          $('#guest-email-form').removeClass('hidden');
+          $('#guest-code-form').addClass('hidden');
+          $('#guest-login-msg').addClass('hidden');
+          $('#guest-login-code').val('');
+          this._guestLoginEmail = '';
+        },
+
+        showGuestLogin() {
+          this._resetGuestLoginForm();
+          $('#login-user-form').addClass('hidden');
+          $('#login-guest-form').removeClass('hidden');
+          $('#login-error').addClass('hidden');
+          setTimeout(() => $('#guest-login-email').focus(), 100);
+        },
+
+        showTeamLogin() {
+          this._resetGuestLoginForm();
+          $('#login-guest-form').addClass('hidden');
+          $('#login-user-form').removeClass('hidden');
+          $('#login-error').addClass('hidden');
+          setTimeout(() => $('#login-email').focus(), 100);
+        },
+
+        requestGuestCode() {
+          if (this._guestOtpSending) return;
+          const email = $('#guest-login-email').val().trim();
+          if (!email) {
+            $('#login-error').text('Enter your invited email.').removeClass('hidden');
+            return;
+          }
+          $('#login-error').addClass('hidden');
+          this._guestOtpSending = true;
+          this.api('guest_otp_request', {
+            email
+          }, 'POST').done(() => {
+            this._guestLoginEmail = email;
+            $('#guest-email-form').addClass('hidden');
+            $('#guest-login-msg').text('Code sent by email. Expires in 10 minutes').removeClass('hidden');
+            $('#guest-code-form').removeClass('hidden');
+            setTimeout(() => $('#guest-login-code').focus(), 100);
+          }).fail((xhr) => {
+            $('#login-error').text(xhr.responseJSON?.error || 'Could not send the code.').removeClass('hidden');
+          }).always(() => {
+            this._guestOtpSending = false;
+          });
+        },
+
+        cancelGuestCode() {
+          this._resetGuestLoginForm();
+          $('#login-error').addClass('hidden');
+          setTimeout(() => $('#guest-login-email').focus(), 100);
+        },
+
+        resendGuestCode() {
+          $('#login-error').addClass('hidden');
+          this.requestGuestCode();
+        },
+
+        verifyGuestCode() {
+          const email = this._guestLoginEmail || $('#guest-login-email').val().trim();
+          const code = $('#guest-login-code').val().trim();
+          if (!email || code.length !== 6) {
+            $('#login-error').text('Enter the 6-digit code.').removeClass('hidden');
+            return;
+          }
+          this.api('guest_otp_verify', {
+            email,
+            code
+          }, 'POST').done(res => {
+            if (res.csrf_token) CSRF_TOKEN = res.csrf_token;
+            $('#view-login').addClass('hidden');
+            $('#login-error').addClass('hidden');
+            this.isGuest = true;
+            this.guestName = res.guest_name || 'Guest';
+            this.projects = res.projects || [];
+            this._enterGuestSession();
+          }).fail((xhr) => {
+            $('#login-error').text(xhr.responseJSON?.error || 'Invalid or expired code.').removeClass('hidden');
+            $('#guest-login-code').val('').focus();
+          });
+        },
+
+        _enterGuestSession() {
+          const detectedTimezone = this.detectTimezone();
+          if (detectedTimezone && this.projects.some(p => !p.timezone)) {
+            this.timezone = detectedTimezone;
+            this.api('guest_set_timezone', {
+              timezone: detectedTimezone
+            }, 'POST').done(() => {
+              this.projects.forEach(p => p.timezone = detectedTimezone);
             });
           } else {
-            this.api('auth_status').done(status => {
-              this.appName = status.app_name || '<?= APP_NAME ?>';
-              this.locale = status.locale || 'en';
-              this.updateBrand();
-              this.appVersion = status.version || '<?= APP_VERSION ?>';
-              this.updateAvailable = status.update_available || false;
-              if (status.needs_setup) {
-                $('#view-setup').removeClass('hidden');
-                setTimeout(() => $('#setup-name').focus(), 100);
-              } else if (status.authenticated) {
-                this.user = status.user;
-                this.timezone = status.user.timezone || '';
-                this.handleRoute();
-                // Auto-check for updates (fire-and-forget, admin only)
-                if (this.user.role === 'admin') {
-                  setTimeout(() => {
-                    this.api('check_update').done(res => {
-                      this.updateAvailable = res.update_available;
-                      this.appVersion = res.current_version;
-                      this._updateSettingsBadge();
-                      this._showUpdateToast();
-                    });
-                  }, 2000);
-                }
-              } else {
-                this._loginRedirect = window.location.hash || '';
-                $('#login-brand').text(this.appName);
-                $('#view-login').removeClass('hidden');
-                const savedEmail = localStorage.getItem('kanban_email') || '';
-                $('#login-email').val(savedEmail);
-                setTimeout(() => $(savedEmail ? '#login-password' : '#login-email').focus(), 100);
-              }
-            });
+            this.timezone = this.projects[0]?.timezone || detectedTimezone || '';
+          }
+          if (window.location.hash) {
+            this.handleRoute();
+          } else if (this.projects.length === 1) {
+            this.openProject(this.projects[0].id);
+          } else {
+            this.showProjects();
           }
         },
 
@@ -7498,8 +7811,26 @@ $isGuestRequest = isset($_GET['guest']);
           if (gSun) gSun.style.display = isDark ? 'inline' : 'none';
         },
 
+        guestNav(actions = '') {
+          const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+          return actions + `<button class="btn btn-ghost btn-sm" onclick="App.toggleTheme()">
+                <svg id="guest-theme-icon-moon" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="2" style="${isDark?'display:none':''}"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+                <svg id="guest-theme-icon-sun" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="2" style="${isDark?'':'display:none'}"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+            </button><button class="btn btn-ghost btn-sm" onclick="App.logout()">Logout</button>`;
+        },
+
         handleRoute() {
           const hash = window.location.hash;
+          if (this.isGuest) {
+            const guestMatch = hash.match(/^#project\/([a-f0-9]+)(?:\/card\/(\d+))?$/);
+            if (guestMatch && this.projects.some(p => p.id == guestMatch[1])) {
+              if (guestMatch[2]) this._pendingCardOpen = parseInt(guestMatch[2]);
+              this.openProject(guestMatch[1]);
+              return;
+            }
+            this.showProjects();
+            return;
+          }
           const cardMatch = hash.match(/^#project\/([a-f0-9]+)\/card\/(\d+)$/);
           const projectMatch = hash.match(/^#project\/([a-f0-9]+)$/);
           if (cardMatch) {
@@ -7709,7 +8040,6 @@ $isGuestRequest = isset($_GET['guest']);
         // API
         api(action, data = null, method = 'GET') {
           let url = `?action=${action}`;
-          if (this.guestToken) url += `&guest=${this.guestToken}`;
           if (method === 'GET' && data) {
             Object.keys(data).forEach(k => url += `&${k}=${encodeURIComponent(data[k])}`);
           }
@@ -7747,7 +8077,19 @@ $isGuestRequest = isset($_GET['guest']);
         renderProjects() {
           const list = $('#projects-list');
           if (!this.projects.length) {
-            list.html('<div class="text-center p-4 text-muted">No projects yet. Create one to get started.</div>');
+            list.html(`<div class="text-center p-4 text-muted">${this.isGuest ? 'No boards are shared with this email.' : 'No projects yet. Create one to get started.'}</div>`);
+            return;
+          }
+          if (this.isGuest) {
+            list.html(this.projects.map((p, i) => `
+                <div class="project-card" data-id="${p.id}" onclick="App.openProject('${p.id}')">
+                    <span class="project-index">${i + 1}</span>
+                    <div class="project-card-info">
+                        <h3>${this.esc(p.name)}</h3>
+                        <span>${this.esc(p.guest_name || 'Guest')}</span>
+                    </div>
+                </div>
+            `).join(''));
             return;
           }
           list.html(this.projects.map((p, i) => {
@@ -7852,6 +8194,9 @@ $isGuestRequest = isset($_GET['guest']);
                 name: 'Project',
                 is_owner: false
               };
+            }
+            if (this.isGuest && this.currentProject.timezone) {
+              this.timezone = this.currentProject.timezone;
             }
             this.columns = columns;
             this.loadBoard(id);
@@ -7998,12 +8343,7 @@ $isGuestRequest = isset($_GET['guest']);
             if (this.currentProject.guest_can_view_time) {
               guestActions += `<button class="btn btn-ghost btn-sm" onclick="App.showTimeReport()"><svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg> <span class="settings-label">Report</span></button>`;
             }
-            const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-            guestActions += `<button class="btn btn-ghost btn-sm" onclick="App.toggleTheme()">
-                <svg id="guest-theme-icon-moon" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="2" style="${isDark?'display:none':''}"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
-                <svg id="guest-theme-icon-sun" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" stroke-width="2" style="${isDark?'':'display:none'}"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
-            </button>`;
-            $('#navbar-actions').html(guestActions);
+            $('#navbar-actions').html(this.guestNav(guestActions));
             if (this.currentProject.guest_has_email) {
               this.loadGuestWatchState();
             }
@@ -9490,7 +9830,7 @@ $isGuestRequest = isset($_GET['guest']);
                 </table>
             `;
             const csvParams = `?action=time_report&project_id=${encodeURIComponent(pid)}&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&format=csv`;
-            const csvUrl = this.guestToken ? `${csvParams}&guest=${encodeURIComponent(this.guestToken)}` : csvParams;
+            const csvUrl = csvParams;
             const footer = `<a class="btn btn-outline-primary" href="${this.escAttr(csvUrl)}" target="_blank">Export CSV</a>`;
             this.openModal('Time Report — ' + this.esc(this.currentProject.name), content, footer);
             $('.modal').addClass('modal-wide');
@@ -9946,15 +10286,14 @@ $isGuestRequest = isset($_GET['guest']);
                 const guests = guestsRes[0] || guestsRes;
                 const webhooks = webhooksRes[0] || webhooksRes;
                 const guestRows = guests.map(g => {
-                  const link = `${location.origin}${location.pathname}?guest=${g.token}`;
+                  const emailLabel = g.email ? this.esc(g.email) : 'No email — cannot sign in';
                   return `<div class="row-card">
                     <div>
                         <strong class="text-base">${this.esc(g.name)}</strong>
-                        <div class="text-xs text-light">${g.can_comment ? 'Can comment' : 'View only'}${g.email ? ' · ' + this.esc(g.email) : ' · no email'}</div>
+                        <div class="text-xs text-light">${g.can_comment ? 'Can comment' : 'View only'} · ${emailLabel}</div>
                     </div>
                     <div class="flex-center gap-sm">
                         <button class="btn btn-ghost btn-sm" onclick="App.editGuest(${g.id},${this.jsArg(g.name)},${this.jsArg(g.email || '')})">Edit</button>
-                        <button class="btn btn-ghost btn-sm" onclick="navigator.clipboard.writeText(${this.jsArg(link)});this.textContent='Copied!'">Copy Link</button>
                         <button class="btn btn-danger btn-sm" onclick="App.deleteGuest(${g.id})">Remove</button>
                     </div>
                 </div>`;
@@ -10093,10 +10432,11 @@ $isGuestRequest = isset($_GET['guest']);
                         </label>
                     </div>
                     <div class="card-detail-section"><h4>Guest Access</h4>
+                        <p class="text-sm text-light mb-2">Guests sign in with their email and a one-time code.</p>
                         ${guestRows}
                         <div class="tag-picker mt-3">
                             <input type="text" id="new-guest-name" placeholder="Guest name" class="tag-input">
-                            <input type="email" id="new-guest-email" placeholder="Email (optional)" class="flex-1 min-w-sm">
+                            <input type="email" id="new-guest-email" placeholder="Email" class="flex-1 min-w-sm">
                             <button class="btn btn-primary btn-sm" onclick="App.createGuest()">Add Guest</button>
                         </div>
                     </div>
@@ -10142,8 +10482,13 @@ $isGuestRequest = isset($_GET['guest']);
     createGuest() {
         const name = $('#new-guest-name').val().trim();
         const email = $('#new-guest-email').val().trim();
-        if (!name) return;
-        this.api('create_guest', { project_id: this.currentProject.id, name, can_comment: 1, email }, 'POST').done(() => this.showSettings('guests'));
+        if (!name || !email) {
+            this.toast('Name and email are required.');
+            return;
+        }
+        this.api('create_guest', { project_id: this.currentProject.id, name, can_comment: 1, email }, 'POST').done(() => this.showSettings('guests')).fail(xhr => {
+            this.toast(xhr.responseJSON?.error || 'Failed to add guest');
+        });
     },
 
     editGuest(id, name, email) {
@@ -10151,7 +10496,7 @@ $isGuestRequest = isset($_GET['guest']);
             <div class="form-group"><label>Name</label>
                 <input type="text" id="edit-guest-name" value="${this.escAttr(name)}">
             </div>
-            <div class="form-group"><label>Email (optional)</label>
+            <div class="form-group"><label>Email</label>
                 <input type="email" id="edit-guest-email" value="${this.escAttr(email)}" placeholder="guest@example.com">
             </div>
         `, `<button class="btn btn-ghost" onclick="App.showSettings('guests')">Cancel</button> <button class="btn btn-primary" onclick="App.saveGuest(${id})">Save</button>`);
@@ -10159,8 +10504,13 @@ $isGuestRequest = isset($_GET['guest']);
     saveGuest(id) {
         const name = $('#edit-guest-name').val().trim();
         const email = $('#edit-guest-email').val().trim();
-        if (!name) return;
-        this.api('update_guest', { id, name, email }, 'POST').done(() => this.showSettings('guests'));
+        if (!name || !email) {
+            this.toast('Name and email are required.');
+            return;
+        }
+        this.api('update_guest', { id, name, email }, 'POST').done(() => this.showSettings('guests')).fail(xhr => {
+            this.toast(xhr.responseJSON?.error || 'Failed to save guest');
+        });
     },
     deleteGuest(id) { this.api('delete_guest', { id }, 'POST').done(() => this.showSettings('guests')); },
 
@@ -10327,6 +10677,10 @@ $isGuestRequest = isset($_GET['guest']);
                 <p class="text-base text">Click <strong>Watch</strong> on a card to receive notifications when someone comments or updates it. You automatically watch cards you create or comment on.</p>
             </div>
             <div class="card-detail-section">
+                <h4>Guest Access</h4>
+                <p class="text-base text">Add an external collaborator in <strong>Project Settings &gt; Guests</strong>. The guest opens the sign-in page, chooses <strong>Guest? Sign in with email code</strong>, and receives a one-time 6-digit code. The code expires in 10 minutes. If the email is invited to several boards, the guest picks one after signing in.</p>
+            </div>
+            <div class="card-detail-section">
                 <h4>Card References</h4>
                 <p class="text-base text">Type <strong>#123</strong> in a card description to link to card 123 on the same board. Click the link to open it, or hover it to preview its title without leaving the current card.</p>
             </div>
@@ -10410,14 +10764,9 @@ $isGuestRequest = isset($_GET['guest']);
 
     loadGuestWatchState() {
         if (!this.currentProject) return;
-        $.when(
-            this.api('guest_watch_status', { project_id: this.currentProject.id }),
-            this.api('list_watchers', { project_id: this.currentProject.id })
-        ).done((statusRes, watchersRes) => {
-            const status = statusRes[0] || statusRes;
-            const watchers = watchersRes[0] || watchersRes;
-            this._guestWatching = status.watching;
-            this._guestWatchCount = watchers.length;
+        this.api('guest_watch_status', { project_id: this.currentProject.id }).done(status => {
+            this._guestWatching = !!status.watching;
+            this._guestWatchCount = status.count || 0;
             this.updateGuestWatchBtn();
         });
     },
@@ -10511,14 +10860,20 @@ $isGuestRequest = isset($_GET['guest']);
 
     // NAVIGATION
     showProjects() {
-        if (this.isGuest) return;
         this.currentProject = null;
         history.replaceState(null, '', window.location.pathname + window.location.search);
         $('#view-login, #view-board, #view-setup').addClass('hidden');
         $('#view-projects').removeClass('hidden');
         $('#breadcrumb').empty();
-        $('#navbar-actions').html(`<div id="user-menu-slot">${this.renderUserMenu()}</div>`);
         $('#guest-banner').addClass('hidden');
+        if (this.isGuest) {
+            $('#new-project-btn').addClass('hidden');
+            $('#navbar-actions').html(this.guestNav());
+            this.renderProjects();
+            return;
+        }
+        $('#new-project-btn').removeClass('hidden');
+        $('#navbar-actions').html(`<div id="user-menu-slot">${this.renderUserMenu()}</div>`);
         this.loadProjects();
     },
 
@@ -10542,7 +10897,8 @@ $isGuestRequest = isset($_GET['guest']);
                     if (!$('#view-board').hasClass('hidden') && this.currentProject) {
                       this.refreshBoard();
                     } else if (!$('#view-projects').hasClass('hidden')) {
-                      this.loadProjects();
+                      if (this.isGuest) this.renderProjects();
+                      else this.loadProjects();
                     }
                   },
 
@@ -10776,9 +11132,7 @@ $isGuestRequest = isset($_GET['guest']);
                   },
 
                   fileUrl(path) {
-                    let url = `?file=${encodeURIComponent(path)}`;
-                    if (this.guestToken) url += `&guest=${encodeURIComponent(this.guestToken)}`;
-                    return url;
+                    return `?file=${encodeURIComponent(path)}`;
                   },
 
                   startCardTimers() {

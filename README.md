@@ -16,7 +16,7 @@ The entire application (backend logic, frontend markup, CSS, and JavaScript) liv
 - Multiple projects with customizable columns
 - Move all cards from one column to another in a single action
 - Team management with roles (admin and member)
-- Guest access via shareable token links
+- Guest access via email one-time codes
 - WYSIWYG editor with markdown shortcuts and paste-over-selection link creation for card descriptions and comments
 - Card references (`#123`) that open the card, with a hover tooltip showing the referred card title
 - Typographic shortcuts, ligatures, e.g.: `:check:` becomes ✅, `->` becomes →, etc.
@@ -82,6 +82,14 @@ Or directly:
 php -S localhost:2020 index.php
 ```
 
+In development, guest login codes are printed instead of emailed when SMTP is not configured. `just start` enables this automatically (foreground: terminal; background: `.server.log`). For a direct `php -S`, set `TASSSKS_DEV_OTP_LOG=1`:
+
+```
+TASSSKS_DEV_OTP_LOG=1 php -S localhost:2020 index.php
+```
+
+If you hit the OTP rate limit while testing, wait 15 minutes or clear the `guest_otp_codes` table. A successful guest login resets that email's counter.
+
 ## User Manual
 
 ### First Run
@@ -133,7 +141,7 @@ Open **Account** from the user menu to change your name, email, password, and ti
 
 ### Guests
 
-Share a project with external collaborators by creating a guest link (project settings). Guests can view the board, add cards, and post comments (but cannot modify structure or settings). Each guest browser reports its timezone once, so timestamps on shared boards are shown in the guest's local time.
+Share a project with external collaborators by adding them in project settings. An email address is required. The guest opens the normal sign-in page, chooses **Guest? Sign in with email code**, and receives a 6-digit one-time code by email. The code expires in 10 minutes and can be used once. If the same email is invited to several projects, the guest picks a board after signing in. Guests can view the board, add cards, and post comments (but cannot modify structure or settings). Each guest browser reports its timezone once, so timestamps on shared boards are shown in the guest's local time.
 
 From the Guests tab in project settings, you can configure:
 
@@ -141,7 +149,7 @@ From the Guests tab in project settings, you can configure:
 - **Sort cards** — allow guests to reorder cards in the first column.
 - **View time report** — allow guests to access the worked time report.
 
-Guests with an email address can watch cards and projects to receive digest notifications.
+Guests can watch cards and projects to receive digest notifications.
 
 ### Watching
 

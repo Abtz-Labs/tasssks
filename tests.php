@@ -53,6 +53,88 @@ if (!$ready) {
   exit(1);
 }
 
+// ─── FAKE SMTP SERVER ────────────────────────────────────
+// Guest email OTP tests read the delivered code from this spool.
+$smtpSpool = sys_get_temp_dir() . '/kanban_smtp_' . getmypid();
+@mkdir($smtpSpool, 0755, true);
+$smtpScript = $smtpSpool . '/server.php';
+file_put_contents($smtpScript, <<<'PHP'
+<?php
+$port = (int) $argv[1];
+$spool = $argv[2];
+$server = @stream_socket_server("tcp://127.0.0.1:$port", $errno, $errstr);
+if (!$server) exit(1);
+file_put_contents($spool . '/ready', '1');
+while (true) {
+    $conn = @stream_socket_accept($server, 30);
+    if (!$conn) continue;
+    fwrite($conn, "220 test ESMTP\r\n");
+    $data = '';
+    $inData = false;
+    while (($line = fgets($conn)) !== false) {
+        $line = rtrim($line, "\r\n");
+        if ($inData) {
+            if ($line === '.') {
+                file_put_contents($spool . '/msg_' . uniqid('', true) . '.eml', $data);
+                $data = '';
+                $inData = false;
+                fwrite($conn, "250 OK\r\n");
+            } else {
+                $data .= $line . "\n";
+            }
+            continue;
+        }
+        $upper = strtoupper($line);
+        if (str_starts_with($upper, 'EHLO')) {
+            fwrite($conn, "250-test\r\n250 OK\r\n");
+        } elseif (str_starts_with($upper, 'HELO')) {
+            fwrite($conn, "250 OK\r\n");
+        } elseif (str_starts_with($upper, 'MAIL FROM')) {
+            fwrite($conn, "250 OK\r\n");
+        } elseif (str_starts_with($upper, 'RCPT TO')) {
+            fwrite($conn, "250 OK\r\n");
+        } elseif ($upper === 'DATA') {
+            fwrite($conn, "354 End data with <CR><LF>.<CR><LF>\r\n");
+            $inData = true;
+        } elseif ($upper === 'QUIT') {
+            fwrite($conn, "221 Bye\r\n");
+            break;
+        } else {
+            fwrite($conn, "250 OK\r\n");
+        }
+    }
+    fclose($conn);
+}
+PHP);
+$smtpPort = 0;
+$smtpProc = null;
+for ($attempt = 0; $attempt < 20; $attempt++) {
+  @unlink($smtpSpool . '/ready');
+  $tryPort = random_int(20000, 45000);
+  $proc = proc_open(
+    sprintf('php %s %d %s', escapeshellarg($smtpScript), $tryPort, escapeshellarg($smtpSpool)),
+    [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+    $smtpPipes
+  );
+  if (!$proc) continue;
+  for ($i = 0; $i < 30; $i++) {
+    if (file_exists($smtpSpool . '/ready')) break;
+    usleep(100_000);
+  }
+  if (file_exists($smtpSpool . '/ready')) {
+    $smtpPort = $tryPort;
+    $smtpProc = $proc;
+    break;
+  }
+  proc_terminate($proc);
+  proc_close($proc);
+}
+if (!$smtpPort) {
+  echo "Fake SMTP server failed to start.\n";
+  proc_terminate($serverProc);
+  exit(1);
+}
+
 function colorGreen(string $s): string
 {
   return "\033[32m" . $s . "\033[0m";
@@ -99,6 +181,44 @@ function req(string $action, array $data = [], string $method = 'GET', string $c
   curl_close($ch);
 
   return ['status' => $httpCode, 'body' => json_decode($body, true) ?? [], 'raw' => $body];
+}
+
+function smtpMessageFiles(): array
+{
+  global $smtpSpool;
+  $files = glob($smtpSpool . '/msg_*.eml') ?: [];
+  sort($files);
+  return $files;
+}
+
+function waitForOtpCode(string $email, int $before): string
+{
+  for ($i = 0; $i < 50; $i++) {
+    $files = smtpMessageFiles();
+    for ($j = $before; $j < count($files); $j++) {
+      $msg = file_get_contents($files[$j]);
+      if (stripos($msg, $email) !== false && preg_match('/code is:\s*(\d{6})/i', $msg, $m)) {
+        return $m[1];
+      }
+    }
+    usleep(100_000);
+  }
+  return '';
+}
+
+function guestLogin(string $email, string $cookie): array
+{
+  $before = count(smtpMessageFiles());
+  $r = req('guest_otp_request', ['email' => $email], 'POST', '', $cookie);
+  if ($r['status'] !== 200) {
+    return ['status' => $r['status'], 'body' => $r['body'], 'csrf' => '', 'code' => ''];
+  }
+  $code = waitForOtpCode($email, $before);
+  if ($code === '') {
+    return ['status' => 0, 'body' => ['error' => 'OTP email not captured'], 'csrf' => '', 'code' => ''];
+  }
+  $r = req('guest_otp_verify', ['email' => $email, 'code' => $code], 'POST', '', $cookie);
+  return ['status' => $r['status'], 'body' => $r['body'], 'csrf' => $r['body']['csrf_token'] ?? '', 'code' => $code];
 }
 
 function reqUpload(string $action, string $filePath, int $cardId, string $csrf = '', string $cookie = ''): array
@@ -187,6 +307,7 @@ $r = req('auth_status');
 assert_eq(true, $r['body']['authenticated'], 'authenticated after setup');
 assert_eq('admin', $r['body']['user']['role'], 'first user is admin');
 assert_eq(false, $r['body']['needs_setup'], 'needs_setup is false after setup');
+assert_eq(false, $r['body']['guest_login_enabled'], 'guest email login is disabled without SMTP');
 
 $r = req('auth_setup', ['name' => 'Dup', 'email' => 'dup@test.com', 'password' => '123456'], 'POST');
 assert_eq(400, $r['status'], 'cannot run setup again');
@@ -644,119 +765,206 @@ $memberRecoveryKey = $r['body']['recovery_key'];
 // ─── GUEST ACCESS ────────────────────────────────────────
 section('Guest Access');
 
+// Point SMTP at the fake server so OTP emails can be captured.
+$r = req('update_smtp_settings', [
+  'smtp_host' => '127.0.0.1',
+  'smtp_port' => $smtpPort,
+  'smtp_user' => '',
+  'smtp_pass' => '',
+  'smtp_from_email' => 'noreply@test.local',
+  'smtp_from_name' => 'Tasssks',
+  'smtp_encryption' => 'none',
+], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'configure test SMTP');
+
+// Email is required to create a guest.
 $r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Guest User', 'can_comment' => 1], 'POST', $adminCsrf);
-assert_eq(200, $r['status'], 'create guest');
-$guestToken = $r['body']['token'];
+assert_eq(400, $r['status'], 'create guest without email rejected');
+
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Guest User', 'can_comment' => 1, 'email' => 'updated@test.com'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'create guest with email');
 $guestId = $r['body']['id'];
+assert_true(empty($r['body']['token']), 'guest token is no longer returned');
 
-$r = req('guest_project_info', ['token' => $guestToken]);
-assert_eq(200, $r['status'], 'guest can get project info');
-assert_eq('Admin Project', $r['body']['name'], 'returns project name');
-
-// Edit guest (add email to existing guest)
-$r = req('update_guest', ['id' => $guestId, 'email' => 'updated@test.com'], 'POST', $adminCsrf);
+// Edit guest email and name.
+$r = req('update_guest', ['id' => $guestId, 'email' => 'updated2@test.com'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'update guest email');
 
 $r = req('list_guests', ['project_id' => $adminProjectId]);
 $updatedGuest = array_values(array_filter($r['body'], fn($g) => $g['name'] === 'Guest User'))[0] ?? null;
-assert_eq('updated@test.com', $updatedGuest['email'] ?? '', 'guest email updated');
+assert_eq('updated2@test.com', $updatedGuest['email'] ?? '', 'guest email updated');
 
-// Edit guest name
 $r = req('update_guest', ['id' => (int)$updatedGuest['id'], 'name' => 'Renamed Guest'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'update guest name');
 
 $r = req('list_guests', ['project_id' => $adminProjectId]);
-$renamedGuest = array_values(array_filter($r['body'], fn($g) => $g['email'] === 'updated@test.com'))[0] ?? null;
+$renamedGuest = array_values(array_filter($r['body'], fn($g) => $g['email'] === 'updated2@test.com'))[0] ?? null;
 assert_eq('Renamed Guest', $renamedGuest['name'] ?? '', 'guest name updated');
 
-// Invalid email rejected
 $r = req('update_guest', ['id' => (int)$renamedGuest['id'], 'email' => 'not-an-email'], 'POST', $adminCsrf);
 assert_eq(400, $r['status'], 'invalid guest email rejected');
+
+$r = req('update_guest', ['id' => (int)$renamedGuest['id'], 'email' => ''], 'POST', $adminCsrf);
+assert_eq(400, $r['status'], 'empty guest email rejected');
+
+// Legacy guests without an email cannot be saved without adding one.
+$legacyDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$legacyDb->prepare("INSERT INTO guests (project_id, token, name, email) VALUES (?, ?, 'Legacy Guest', '')")
+  ->execute([$adminProjectId, 'legacy-' . bin2hex(random_bytes(8))]);
+$legacyGuestId = (int) $legacyDb->lastInsertId();
+$r = req('update_guest', ['id' => $legacyGuestId, 'name' => 'Renamed Legacy'], 'POST', $adminCsrf);
+assert_eq(400, $r['status'], 'legacy guest update requires an email');
+$r = req('update_guest', ['id' => $legacyGuestId, 'name' => 'Renamed Legacy', 'email' => 'legacy@test.com'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'legacy guest can be fixed by adding an email');
+req('delete_guest', ['id' => $legacyGuestId], 'POST', $adminCsrf);
 
 // Member cannot edit guest on admin project (uses member cookie from earlier login)
 $r = req('update_guest', ['id' => (int)$renamedGuest['id'], 'name' => 'Hacked'], 'POST', $memberCsrf, $memberCookie);
 assert_eq(403, $r['status'], 'member cannot edit guest on admin project');
 
-// Guest with email
+// Guest with email used by the remaining guest tests.
 $r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Email Guest', 'can_comment' => 1, 'email' => 'guest@test.com'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'create guest with email');
-$emailGuestToken = $r['body']['token'];
 
 $r = req('list_guests', ['project_id' => $adminProjectId]);
 $emailGuest = array_values(array_filter($r['body'], fn($g) => $g['name'] === 'Email Guest'))[0] ?? null;
 assert_true(!empty($emailGuest), 'email guest exists in list');
 assert_eq('guest@test.com', $emailGuest['email'] ?? '', 'guest email is stored');
+assert_true(!isset($emailGuest['token']), 'list_guests does not expose tokens');
 
-// Guest with email can watch project
-$guestWatchCookie = tempnam(sys_get_temp_dir(), 'kanban_gw_');
-$ch = curl_init();
-curl_setopt_array($ch, [
-  CURLOPT_URL => "http://localhost:$TEST_PORT/?action=auth_status&guest=$emailGuestToken",
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_HEADER => true,
-  CURLOPT_COOKIEFILE => $guestWatchCookie,
-  CURLOPT_COOKIEJAR => $guestWatchCookie,
-]);
-$response = curl_exec($ch);
-$headerSize = curl_getinfo($ch, CURLINFO_HEADER_SIZE);
-$gwAuth = json_decode(substr($response, $headerSize), true);
-curl_close($ch);
-$guestWatchCsrf = $gwAuth['csrf_token'] ?? '';
+// OTP login.
+$guestCookie = tempnam(sys_get_temp_dir(), 'kanban_guest_');
+$login = guestLogin('guest@test.com', $guestCookie);
+assert_eq(200, $login['status'], 'guest OTP login succeeds');
+$guestCsrf = $login['csrf'];
+$otpCheck = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$otpCheckStmt = $otpCheck->prepare("SELECT COUNT(*) FROM guest_otp_codes WHERE lower(email) = ?");
+$otpCheckStmt->execute(['guest@test.com']);
+assert_eq(0, (int) $otpCheckStmt->fetchColumn(), 'successful guest login clears OTP request counters');
+assert_true(!empty($guestCsrf), 'guest login returns a CSRF token');
+$guestProjects = $login['body']['projects'] ?? [];
+assert_true(count($guestProjects) >= 1, 'guest login returns projects');
+assert_eq('Admin Project', $guestProjects[0]['name'] ?? '', 'guest project list includes the board');
 
-$ch = curl_init();
-curl_setopt_array($ch, [
-  CURLOPT_URL => "http://localhost:$TEST_PORT/?action=guest_watch&guest=$emailGuestToken",
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_HEADER => true,
-  CURLOPT_POST => true,
-  CURLOPT_POSTFIELDS => json_encode(['project_id' => $adminProjectId]),
-  CURLOPT_HTTPHEADER => ['Content-Type: application/json', "X-CSRF-Token: $guestWatchCsrf"],
-  CURLOPT_COOKIEFILE => $guestWatchCookie,
-  CURLOPT_COOKIEJAR => $guestWatchCookie,
-]);
-$response = curl_exec($ch);
-$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-curl_close($ch);
-assert_eq(200, $httpCode, 'guest with email can watch project');
+$r = req('auth_status', [], 'GET', '', $guestCookie);
+assert_eq(true, $r['body']['guest_authenticated'] ?? false, 'auth_status restores the guest session');
 
-// Guest without email cannot watch (create a fresh no-email guest)
-$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'No Email Guest', 'can_comment' => 1], 'POST', $adminCsrf);
-$noEmailGuestToken = $r['body']['token'];
+// One email invited to several projects gets a project list.
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Multi Guest', 'email' => 'multi@test.com'], 'POST', $adminCsrf);
+$multiAdminId = $r['body']['id'];
+$r = req('create_guest', ['project_id' => $memberProjectId, 'name' => 'Multi Guest', 'email' => 'multi@test.com'], 'POST', $adminCsrf);
+$multiMemberId = $r['body']['id'];
+$multiCookie = tempnam(sys_get_temp_dir(), 'kanban_multi_');
+$multiLogin = guestLogin('multi@test.com', $multiCookie);
+assert_eq(200, $multiLogin['status'], 'multi-project guest login succeeds');
+assert_eq(2, count($multiLogin['body']['projects'] ?? []), 'guest login returns every invited project');
 
-$ch = curl_init();
-curl_setopt_array($ch, [
-  CURLOPT_URL => "http://localhost:$TEST_PORT/?action=guest_watch&guest=$noEmailGuestToken",
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_HEADER => true,
-  CURLOPT_POST => true,
-  CURLOPT_POSTFIELDS => json_encode(['project_id' => $adminProjectId]),
-  CURLOPT_HTTPHEADER => ['Content-Type: application/json', "X-CSRF-Token: $guestWatchCsrf"],
-  CURLOPT_COOKIEFILE => $guestWatchCookie,
-  CURLOPT_COOKIEJAR => $guestWatchCookie,
-]);
-$response = curl_exec($ch);
-$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-curl_close($ch);
-assert_eq(403, $httpCode, 'guest without email cannot watch');
+// Repeated logins from a multi-project guest must not trip the per-email limit.
+$repeatCookie = tempnam(sys_get_temp_dir(), 'kanban_repeat_');
+for ($i = 0; $i < 6; $i++) {
+  $repeatLogin = guestLogin('multi@test.com', $repeatCookie);
+  assert_eq(200, $repeatLogin['status'], 'repeat multi-project login ' . ($i + 1) . ' succeeds');
+}
+@unlink($repeatCookie);
+@unlink($multiCookie);
+req('delete_guest', ['id' => $multiAdminId], 'POST', $adminCsrf);
+req('delete_guest', ['id' => $multiMemberId], 'POST', $adminCsrf);
 
-// Guest can unwatch
-$ch = curl_init();
-curl_setopt_array($ch, [
-  CURLOPT_URL => "http://localhost:$TEST_PORT/?action=guest_unwatch&guest=$emailGuestToken",
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_HEADER => true,
-  CURLOPT_POST => true,
-  CURLOPT_POSTFIELDS => json_encode(['project_id' => $adminProjectId]),
-  CURLOPT_HTTPHEADER => ['Content-Type: application/json', "X-CSRF-Token: $guestWatchCsrf"],
-  CURLOPT_COOKIEFILE => $guestWatchCookie,
-  CURLOPT_COOKIEJAR => $guestWatchCookie,
-]);
-$response = curl_exec($ch);
-$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-curl_close($ch);
-assert_eq(200, $httpCode, 'guest with email can unwatch');
+// Unknown emails get the same response and no email is sent.
+$smtpBefore = count(smtpMessageFiles());
+$r = req('guest_otp_request', ['email' => 'nobody@test.com'], 'POST');
+assert_eq(200, $r['status'], 'unknown email returns a generic success');
+assert_eq($smtpBefore, count(smtpMessageFiles()), 'unknown email does not send a code');
 
-@unlink($guestWatchCookie);
+// Unknown emails still consume the rate limit, so 429s do not reveal them.
+for ($i = 0; $i < 4; $i++) {
+  $r = req('guest_otp_request', ['email' => 'nobody@test.com'], 'POST');
+  assert_eq(200, $r['status'], 'unknown email request ' . ($i + 2) . ' allowed');
+}
+$r = req('guest_otp_request', ['email' => 'nobody@test.com'], 'POST');
+assert_eq(429, $r['status'], 'unknown email is rate limited like an invited email');
+
+// Wrong code is rejected, the right code still works, and codes are single use.
+$codeCookie = tempnam(sys_get_temp_dir(), 'kanban_otp_');
+$smtpBefore = count(smtpMessageFiles());
+$r = req('guest_otp_request', ['email' => 'guest@test.com'], 'POST');
+assert_eq(200, $r['status'], 'request OTP for existing guest');
+$code = waitForOtpCode('guest@test.com', $smtpBefore);
+assert_true($code !== '', 'OTP email was captured');
+$wrongCode = $code === '000000' ? '111111' : '000000';
+$r = req('guest_otp_verify', ['email' => 'guest@test.com', 'code' => $wrongCode], 'POST', '', $codeCookie);
+assert_eq(403, $r['status'], 'wrong OTP code rejected');
+$r = req('guest_otp_verify', ['email' => 'guest@test.com', 'code' => $code], 'POST', '', $codeCookie);
+assert_eq(200, $r['status'], 'correct OTP code works after one wrong attempt');
+$r = req('guest_otp_verify', ['email' => 'guest@test.com', 'code' => $code], 'POST', '', $codeCookie);
+assert_eq(403, $r['status'], 'used OTP code cannot be reused');
+@unlink($codeCookie);
+
+// Deleting a guest revokes access even if a code was already sent.
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Revoked Guest', 'email' => 'revoked@test.com'], 'POST', $adminCsrf);
+$revokedId = $r['body']['id'];
+$smtpBefore = count(smtpMessageFiles());
+$r = req('guest_otp_request', ['email' => 'revoked@test.com'], 'POST');
+$revokedCode = waitForOtpCode('revoked@test.com', $smtpBefore);
+assert_true($revokedCode !== '', 'revoked guest OTP was captured');
+$r = req('delete_guest', ['id' => $revokedId], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'delete guest');
+$revokedCookie = tempnam(sys_get_temp_dir(), 'kanban_revoked_');
+$r = req('guest_otp_verify', ['email' => 'revoked@test.com', 'code' => $revokedCode], 'POST', '', $revokedCookie);
+assert_eq(403, $r['status'], 'deleted guest cannot use an issued code');
+
+// Re-inviting the same email invalidates codes issued before deletion.
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Re-invited Guest', 'email' => 'revoked@test.com'], 'POST', $adminCsrf);
+$reinvitedId = $r['body']['id'];
+$r = req('guest_otp_verify', ['email' => 'revoked@test.com', 'code' => $revokedCode], 'POST', '', $revokedCookie);
+assert_eq(403, $r['status'], 're-invited guest cannot reuse a code issued before deletion');
+req('delete_guest', ['id' => $reinvitedId], 'POST', $adminCsrf);
+@unlink($revokedCookie);
+
+// OTP request rate limit.
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Limit Guest', 'email' => 'limit@test.com'], 'POST', $adminCsrf);
+$limitGuestId = $r['body']['id'];
+for ($i = 0; $i < 5; $i++) {
+  $r = req('guest_otp_request', ['email' => 'limit@test.com'], 'POST');
+  assert_eq(200, $r['status'], "OTP request " . ($i + 1) . " allowed");
+}
+$r = req('guest_otp_request', ['email' => 'limit@test.com'], 'POST');
+assert_eq(429, $r['status'], 'OTP request rate limit enforced');
+req('delete_guest', ['id' => $limitGuestId], 'POST', $adminCsrf);
+
+// Legacy token links no longer authorize.
+$anonCookie = tempnam(sys_get_temp_dir(), 'kanban_anon_');
+$r = req('list_cards', ['project_id' => $adminProjectId, 'guest' => 'any-legacy-token'], 'GET', '', $anonCookie);
+assert_eq(401, $r['status'], 'legacy guest token query no longer authorizes');
+@unlink($anonCookie);
+
+// Guest with email can watch the project.
+$r = req('guest_watch', ['project_id' => $adminProjectId], 'POST', $guestCsrf, $guestCookie);
+assert_eq(200, $r['status'], 'guest with email can watch project');
+$r = req('guest_watch_status', ['project_id' => $adminProjectId], 'GET', '', $guestCookie);
+assert_eq(true, $r['body']['watching'] ?? false, 'guest watch status is true');
+assert_true(($r['body']['count'] ?? 0) >= 1, 'guest watch status includes the watcher count');
+
+$r = req('guest_unwatch', ['project_id' => $adminProjectId], 'POST', $guestCsrf, $guestCookie);
+assert_eq(200, $r['status'], 'guest with email can unwatch');
+
+$r = req('auth_status', [], 'GET', '', $guestCookie);
+assert_true(!empty($r['body']['guest_login_enabled']), 'auth_status reports guest email login as enabled');
+
+// UI: guest login form exists and token links are gone.
+$src = file_get_contents(__DIR__ . '/index.php');
+assert_true(str_contains($src, 'id="guest-login-email"'), 'guest login email field exists');
+assert_true(str_contains($src, 'id="guest-login-code"'), 'guest login code field exists');
+assert_true(str_contains($src, 'id="guest-email-form"'), 'guest email step is separate from the code step');
+assert_true(str_contains($src, 'App.cancelGuestCode()'), 'guest OTP cancel button exists');
+assert_true(str_contains($src, 'App.resendGuestCode()'), 'guest OTP resend button exists');
+assert_true(str_contains($src, 'Code sent by email. Expires in 10 minutes'), 'guest OTP sent copy is concise');
+assert_true(str_contains($src, "this.api('guest_otp_request'"), 'guest OTP request is wired');
+assert_true(str_contains($src, "this.api('guest_otp_verify'"), 'guest OTP verify is wired');
+assert_true(str_contains($src, 'this.projects.some(p => !p.timezone)'), 'guest timezone is written once');
+assert_true(str_contains($src, 'if (window.location.hash)'), 'guest session honors deep links');
+assert_true(!str_contains($src, 'Copy Link'), 'guest copy-link button removed');
+assert_true(!str_contains($src, '?guest='), 'guest token URLs removed');
 
 // ─── WEBHOOKS ───────────────────────────────────────────
 section('Webhooks');
@@ -893,10 +1101,10 @@ $r = req('unwatch', ['project_id' => $adminProjectId], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'unwatch project succeeds');
 
 // Unauthenticated cannot watch
-$guestCookie = tempnam(sys_get_temp_dir(), 'kanban_guest_');
-$r = req('watch', ['project_id' => $adminProjectId], 'POST', '', $guestCookie);
+$anonWatchCookie = tempnam(sys_get_temp_dir(), 'kanban_anonwatch_');
+$r = req('watch', ['project_id' => $adminProjectId], 'POST', '', $anonWatchCookie);
 assert_eq(403, $r['status'], 'unauthenticated cannot watch');
-@unlink($guestCookie);
+@unlink($anonWatchCookie);
 
 // ─── NOTIFICATION SETTINGS ──────────────────────────────
 section('Notification Settings');
@@ -927,64 +1135,16 @@ section('Guest Card Creation & Sorting');
 $r = req('update_project', ['id' => $adminProjectId, 'guest_can_create_cards' => 1, 'guest_can_sort_cards' => 1], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'enable guest permissions');
 
-$guestCookie2 = tempnam(sys_get_temp_dir(), 'kanban_g2_');
-
-// Get guest CSRF token by hitting auth_status to establish session
-$ch = curl_init();
-curl_setopt_array($ch, [
-  CURLOPT_URL => "http://localhost:$TEST_PORT/?action=auth_status&guest=$guestToken",
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_HEADER => true,
-  CURLOPT_COOKIEFILE => $guestCookie2,
-  CURLOPT_COOKIEJAR => $guestCookie2,
-]);
-$response = curl_exec($ch);
-$headerSize = curl_getinfo($ch, CURLINFO_HEADER_SIZE);
-$guestAuthBody = json_decode(substr($response, $headerSize), true);
-curl_close($ch);
-$guestCsrf = $guestAuthBody['csrf_token'] ?? '';
-
-$guestUrl = "http://localhost:$TEST_PORT/?action=create_card&guest=$guestToken";
-$ch = curl_init();
-curl_setopt_array($ch, [
-  CURLOPT_URL => $guestUrl,
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_HEADER => true,
-  CURLOPT_POST => true,
-  CURLOPT_POSTFIELDS => json_encode(['column_id' => $colId, 'title' => 'Guest card']),
-  CURLOPT_HTTPHEADER => ['Content-Type: application/json', "X-CSRF-Token: $guestCsrf"],
-  CURLOPT_COOKIEFILE => $guestCookie2,
-  CURLOPT_COOKIEJAR => $guestCookie2,
-]);
-$response = curl_exec($ch);
-$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-$headerSize = curl_getinfo($ch, CURLINFO_HEADER_SIZE);
-$body = json_decode(substr($response, $headerSize), true);
-curl_close($ch);
-assert_eq(200, $httpCode, 'guest can create card in first column');
-$guestCardId = $body['id'] ?? 0;
+$r = req('create_card', ['column_id' => $colId, 'title' => 'Guest card'], 'POST', $guestCsrf, $guestCookie);
+assert_eq(200, $r['status'], 'guest can create card in first column');
+$guestCardId = $r['body']['id'] ?? 0;
 assert_true($guestCardId > 0, 'guest card has an ID');
 
 // Guest cannot create in second column
 $r = req('list_columns', ['project_id' => $adminProjectId]);
 $secondColId = $r['body'][1]['id'] ?? 0;
-$ch = curl_init();
-curl_setopt_array($ch, [
-  CURLOPT_URL => "http://localhost:$TEST_PORT/?action=create_card&guest=$guestToken",
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_HEADER => true,
-  CURLOPT_POST => true,
-  CURLOPT_POSTFIELDS => json_encode(['column_id' => $secondColId, 'title' => 'Bad card']),
-  CURLOPT_HTTPHEADER => ['Content-Type: application/json', "X-CSRF-Token: $guestCsrf"],
-  CURLOPT_COOKIEFILE => $guestCookie2,
-  CURLOPT_COOKIEJAR => $guestCookie2,
-]);
-$response = curl_exec($ch);
-$httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-curl_close($ch);
-assert_eq(403, $httpCode, 'guest cannot create card in second column');
-
-@unlink($guestCookie2);
+$r = req('create_card', ['column_id' => $secondColId, 'title' => 'Bad card'], 'POST', $guestCsrf, $guestCookie);
+assert_eq(403, $r['status'], 'guest cannot create card in second column');
 
 // ─── CARD METADATA ──────────────────────────────────────
 section('Card Metadata');
@@ -998,6 +1158,17 @@ assert_true(array_key_exists('author_name', $testCard), 'card has author_name fi
 
 // ─── SMTP SETTINGS ──────────────────────────────────────
 section('SMTP Settings');
+
+// Reset SMTP so the default-state assertions are deterministic.
+$r = req('update_smtp_settings', [
+  'smtp_host' => '',
+  'smtp_port' => 587,
+  'smtp_user' => '',
+  'smtp_from_email' => '',
+  'smtp_from_name' => '',
+  'smtp_encryption' => 'tls',
+], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'reset SMTP settings for test');
 
 // Only admin can manage SMTP
 $r = req('get_smtp_settings', [], 'GET', '', $memberCookie2);
@@ -1035,6 +1206,17 @@ assert_eq(400, $r['status'], 'invalid encryption rejected');
 
 $r = req('update_smtp_settings', [], 'POST', $memberCsrf2, $memberCookie2);
 assert_eq(403, $r['status'], 'member cannot update SMTP settings');
+
+// Restore the fake SMTP server for the remaining guest OTP tests.
+$r = req('update_smtp_settings', [
+  'smtp_host' => '127.0.0.1',
+  'smtp_port' => $smtpPort,
+  'smtp_user' => '',
+  'smtp_from_email' => 'noreply@test.local',
+  'smtp_from_name' => 'Tasssks',
+  'smtp_encryption' => 'none',
+], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'restore test SMTP');
 
 // ─── SEND NOTIFICATIONS (IMMEDIATE) ─────────────────────
 section('Send Notifications (Immediate)');
@@ -1160,34 +1342,8 @@ assert_true(isset($proj['is_watching']), 'project has is_watching field');
 assert_eq(true, (bool)$proj['is_watching'], 'admin is watching the project');
 
 // Have the email guest re-watch for combined count test
-$gwCookie = tempnam(sys_get_temp_dir(), 'kanban_gwc_');
-$ch = curl_init();
-curl_setopt_array($ch, [
-  CURLOPT_URL => "http://localhost:$TEST_PORT/?action=auth_status&guest=$emailGuestToken",
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_HEADER => true,
-  CURLOPT_COOKIEFILE => $gwCookie,
-  CURLOPT_COOKIEJAR => $gwCookie,
-]);
-$resp = curl_exec($ch);
-$hs = curl_getinfo($ch, CURLINFO_HEADER_SIZE);
-$gwCsrf = (json_decode(substr($resp, $hs), true))['csrf_token'] ?? '';
-curl_close($ch);
-
-$ch = curl_init();
-curl_setopt_array($ch, [
-  CURLOPT_URL => "http://localhost:$TEST_PORT/?action=guest_watch&guest=$emailGuestToken",
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_HEADER => true,
-  CURLOPT_POST => true,
-  CURLOPT_POSTFIELDS => json_encode(['project_id' => $adminProjectId]),
-  CURLOPT_HTTPHEADER => ['Content-Type: application/json', "X-CSRF-Token: $gwCsrf"],
-  CURLOPT_COOKIEFILE => $gwCookie,
-  CURLOPT_COOKIEJAR => $gwCookie,
-]);
-curl_exec($ch);
-curl_close($ch);
-@unlink($gwCookie);
+$r = req('guest_watch', ['project_id' => $adminProjectId], 'POST', $guestCsrf, $guestCookie);
+assert_eq(200, $r['status'], 'guest re-watch for combined count');
 
 // list_watchers includes both users and guests
 $r = req('list_watchers', ['project_id' => $adminProjectId]);
@@ -1591,9 +1747,11 @@ assert_eq(401, $httpCode, 'leading slash does not bypass file authorization');
 
 $ch = curl_init();
 curl_setopt_array($ch, [
-  CURLOPT_URL => "$BASE/?file=" . urlencode($attPath) . '&guest=' . urlencode($guestToken),
+  CURLOPT_URL => "$BASE/?file=" . urlencode($attPath),
   CURLOPT_RETURNTRANSFER => true,
   CURLOPT_HEADER => true,
+  CURLOPT_COOKIEFILE => $guestCookie,
+  CURLOPT_COOKIEJAR => $guestCookie,
 ]);
 $response = curl_exec($ch);
 $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
@@ -2126,16 +2284,7 @@ assert_eq('Admin', $r['body'][0]['author_name'], 'author_name stored on entry');
 assert_true(!empty($r['body'][0]['card_title']), 'card_title stored on entry');
 
 // Guest access to time report (disabled by default)
-$guestToken = '';
-$r = req('list_guests', ['project_id' => $adminProjectId], 'GET', '', $cookieFile);
-if (count($r['body']) === 0) {
-  $r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Time Guest'], 'POST', $adminCsrf);
-  $guestToken = $r['body']['token'];
-} else {
-  $guestToken = $r['body'][0]['token'];
-}
-$guestCookie = tempnam(sys_get_temp_dir(), 'kanban_guest_');
-$r = req('time_report', ['project_id' => $adminProjectId, 'guest' => $guestToken], 'GET', '', $guestCookie);
+$r = req('time_report', ['project_id' => $adminProjectId], 'GET', '', $guestCookie);
 assert_eq(403, $r['status'], 'guest cannot access time report by default');
 
 // Enable guest time access
@@ -2143,43 +2292,52 @@ $r = req('update_project', ['id' => $adminProjectId, 'guest_can_view_time' => 1]
 assert_eq(200, $r['status'], 'enable guest_can_view_time');
 
 // Guest can now access time report
-$r = req('time_report', ['project_id' => $adminProjectId, 'guest' => $guestToken], 'GET', '', $guestCookie);
+$r = req('time_report', ['project_id' => $adminProjectId], 'GET', '', $guestCookie);
 assert_eq(200, $r['status'], 'guest can access time report when enabled');
 assert_true(isset($r['body']['total_minutes']), 'guest sees report data');
 
-// Regression: guest token must exist and belong to the project
-$r = req('time_report', ['project_id' => $adminProjectId, 'guest' => 'not-a-valid-token'], 'GET', '', $guestCookie);
-assert_eq(401, $r['status'], 'time report rejects an invalid guest token');
+// Regression: an anonymous request is rejected.
+$anonTimeCookie = tempnam(sys_get_temp_dir(), 'kanban_anon_time_');
+$r = req('time_report', ['project_id' => $adminProjectId], 'GET', '', $anonTimeCookie);
+assert_eq(401, $r['status'], 'time report rejects an unauthenticated request');
+@unlink($anonTimeCookie);
 
-$r = req('create_guest', ['project_id' => $memberProjectId, 'name' => 'Other Project Guest'], 'POST', $adminCsrf);
-$otherGuestToken = $r['body']['token'];
-$r = req('time_report', ['project_id' => $adminProjectId, 'guest' => $otherGuestToken], 'GET', '', $guestCookie);
-assert_eq(401, $r['status'], 'time report rejects a guest token from another project');
+$r = req('create_guest', ['project_id' => $memberProjectId, 'name' => 'Other Project Guest', 'email' => 'other@test.com'], 'POST', $adminCsrf);
+$otherGuestId = $r['body']['id'];
+assert_true($otherGuestId > 0, 'create guest on another project');
+$otherCookie = tempnam(sys_get_temp_dir(), 'kanban_other_guest_');
+$otherLogin = guestLogin('other@test.com', $otherCookie);
+assert_eq(200, $otherLogin['status'], 'other project guest login succeeds');
+$r = req('time_report', ['project_id' => $adminProjectId], 'GET', '', $otherCookie);
+assert_eq(401, $r['status'], 'time report rejects a guest from another project');
+$r = req('time_report', ['project_id' => $adminProjectId, 'format' => 'csv'], 'GET', '', $otherCookie);
+assert_eq(401, $r['status'], 'csv time report rejects a guest from another project');
+@unlink($otherCookie);
 
-$r = req('time_report', ['project_id' => $adminProjectId, 'guest' => $otherGuestToken, 'format' => 'csv'], 'GET', '', $guestCookie);
-assert_eq(401, $r['status'], 'csv time report rejects a guest token from another project');
-
-// Regression: revoked guest links stop working
-$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Revoked Guest'], 'POST', $adminCsrf);
+// Regression: deleting a guest revokes access immediately.
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Time Revoked Guest', 'email' => 'timerevoked@test.com'], 'POST', $adminCsrf);
 $revokedGuestId = $r['body']['id'];
-$revokedGuestToken = $r['body']['token'];
+$revokedCookie = tempnam(sys_get_temp_dir(), 'kanban_time_revoked_');
+$revokedLogin = guestLogin('timerevoked@test.com', $revokedCookie);
+assert_eq(200, $revokedLogin['status'], 'revoked guest can log in before deletion');
 $r = req('delete_guest', ['id' => $revokedGuestId], 'POST', $adminCsrf);
-assert_eq(200, $r['status'], 'revoke guest link');
-$r = req('time_report', ['project_id' => $adminProjectId, 'guest' => $revokedGuestToken], 'GET', '', $guestCookie);
-assert_eq(401, $r['status'], 'revoked guest token cannot access time report');
+assert_eq(200, $r['status'], 'delete guest for time report test');
+$r = req('time_report', ['project_id' => $adminProjectId], 'GET', '', $revokedCookie);
+assert_eq(401, $r['status'], 'deleted guest session cannot access time report');
+@unlink($revokedCookie);
 
 // Regression: listing time entries honors guest_can_view_time
 $r = req('update_project', ['id' => $adminProjectId, 'guest_can_view_time' => 0], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'disable guest_can_view_time for list test');
-$r = req('list_time_entries', ['project_id' => $adminProjectId, 'guest' => $guestToken], 'GET', '', $guestCookie);
+$r = req('list_time_entries', ['project_id' => $adminProjectId], 'GET', '', $guestCookie);
 assert_eq(403, $r['status'], 'guest without time permission cannot list time entries');
-$r = req('list_cards', ['project_id' => $adminProjectId, 'guest' => $guestToken], 'GET', '', $guestCookie);
+$r = req('list_cards', ['project_id' => $adminProjectId], 'GET', '', $guestCookie);
 $guestCard = array_values(array_filter($r['body'], fn($c) => $c['id'] == $timeCardId))[0] ?? null;
 assert_true($guestCard !== null && !array_key_exists('total_minutes', $guestCard), 'guest without time permission sees no card total_minutes');
 $r = req('update_project', ['id' => $adminProjectId, 'guest_can_view_time' => 1], 'POST', $adminCsrf);
-$r = req('list_time_entries', ['project_id' => $adminProjectId, 'guest' => $guestToken], 'GET', '', $guestCookie);
+$r = req('list_time_entries', ['project_id' => $adminProjectId], 'GET', '', $guestCookie);
 assert_eq(200, $r['status'], 'guest with time permission can list time entries');
-$r = req('list_cards', ['project_id' => $adminProjectId, 'guest' => $guestToken], 'GET', '', $guestCookie);
+$r = req('list_cards', ['project_id' => $adminProjectId], 'GET', '', $guestCookie);
 $guestCard = array_values(array_filter($r['body'], fn($c) => $c['id'] == $timeCardId))[0] ?? null;
 assert_true($guestCard !== null && isset($guestCard['total_minutes']), 'guest with time permission sees card total_minutes');
 
@@ -2190,7 +2348,7 @@ $r = req('create_card', ['column_id' => $memberCol, 'title' => 'Foreign time car
 $foreignCardId = $r['body']['id'] ?? 0;
 $r = req('create_time_entry', ['card_id' => $foreignCardId, 'minutes' => 15, 'worked_at' => '2026-08-17'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'create time entry on foreign card');
-$r = req('list_time_entries', ['project_id' => $adminProjectId, 'card_id' => $foreignCardId, 'guest' => $guestToken], 'GET', '', $guestCookie);
+$r = req('list_time_entries', ['project_id' => $adminProjectId, 'card_id' => $foreignCardId], 'GET', '', $guestCookie);
 assert_eq(404, $r['status'], 'list time entries rejects a card from another project');
 
 // list_projects includes guest_can_view_time
@@ -2557,8 +2715,6 @@ $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
 curl_close($ch);
 assert_eq(403, $code, 'index.php.bak blocked by security');
 
-@unlink($guestCookie);
-
 // ─── PROJECT REPORTING SETTINGS ─────────────────────────
 section('Project Reporting Settings');
 
@@ -2689,25 +2845,33 @@ $r = req('auth_status');
 assert_eq('America/Sao_Paulo', $r['body']['user']['timezone'], 'omitted timezone is preserved');
 
 // Guests have their own timezone definition.
-$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Timezone Guest', 'can_comment' => 1], 'POST', $adminCsrf);
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Timezone Guest', 'can_comment' => 1, 'email' => 'tz@test.com'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'create guest for timezone test');
-$tzGuestToken = $r['body']['token'];
+$tzCookie = tempnam(sys_get_temp_dir(), 'kanban_tz_');
+$tzLogin = guestLogin('tz@test.com', $tzCookie);
+assert_eq(200, $tzLogin['status'], 'timezone guest login succeeds');
+$tzCsrf = $tzLogin['csrf'];
 
-$r = req('guest_project_info', ['token' => $tzGuestToken]);
+$r = req('guest_project_info', ['project_id' => $adminProjectId], 'GET', '', $tzCookie);
 assert_eq(200, $r['status'], 'guest project info returns 200');
 assert_eq('', $r['body']['timezone'], 'default guest timezone is empty');
 
-$r = req('guest_set_timezone', ['token' => $tzGuestToken, 'timezone' => 'Europe/Berlin'], 'POST', $adminCsrf);
+$r = req('guest_set_timezone', ['timezone' => 'Europe/Berlin'], 'POST', $tzCsrf, $tzCookie);
 assert_eq(200, $r['status'], 'guest timezone can be set');
 
-$r = req('guest_project_info', ['token' => $tzGuestToken]);
+$r = req('guest_project_info', ['project_id' => $adminProjectId], 'GET', '', $tzCookie);
 assert_eq('Europe/Berlin', $r['body']['timezone'], 'guest timezone persisted');
 
-$r = req('guest_set_timezone', ['token' => $tzGuestToken, 'timezone' => 'Bad/../Zone'], 'POST', $adminCsrf);
+$r = req('guest_set_timezone', ['timezone' => 'Bad/../Zone'], 'POST', $tzCsrf, $tzCookie);
 assert_eq(400, $r['status'], 'invalid guest timezone rejected');
 
-$r = req('guest_set_timezone', ['token' => 'no-such-token', 'timezone' => 'UTC'], 'POST', $adminCsrf);
-assert_eq(404, $r['status'], 'unknown guest token rejected');
+$anonTzCookie = tempnam(sys_get_temp_dir(), 'kanban_anon_tz_');
+$r = req('auth_status', [], 'GET', '', $anonTzCookie);
+$anonTzCsrf = $r['body']['csrf_token'] ?? '';
+$r = req('guest_set_timezone', ['timezone' => 'UTC'], 'POST', $anonTzCsrf, $anonTzCookie);
+assert_eq(401, $r['status'], 'guest timezone requires a guest session');
+@unlink($anonTzCookie);
+@unlink($tzCookie);
 
 // The UI renders UTC timestamps through the timezone-aware formatter.
 $src = file_get_contents(__DIR__ . '/index.php');
@@ -2716,6 +2880,7 @@ assert_true(str_contains($src, 'id="account-timezone"'), 'account settings expos
 assert_true(str_contains($src, 'this.formatDateTime(card.created_at)'), 'card timestamps use the timezone formatter');
 assert_true(str_contains($src, 'this.formatDateTime(c.created_at)'), 'comment timestamps use the timezone formatter');
 assert_true(str_contains($src, "if (\$version < 13)"), 'timezone migration is versioned');
+assert_true(str_contains($src, "if (\$version < 14)"), 'guest OTP migration is versioned');
 
 // ─── CODE QUALITY ────────────────────────────────────────
 section('Code Quality');
@@ -2781,10 +2946,11 @@ assert_eq(2, $rawRotateCount, 'recovery key updates only appear in recovery-key 
 // Output encoding helpers and safe color rendering
 assert_true(str_contains($src, 'jsArg('), 'jsArg helper defined for inline JS values');
 assert_true(str_contains($src, 'safeColor('), 'safeColor helper defined for dynamic colors');
-assert_true(str_contains($src, 'fileUrl(path)'), 'guest attachment URLs include the guest token');
+assert_true(str_contains($src, 'fileUrl(path)'), 'attachment URLs use the session cookie');
+assert_true(!str_contains($src, 'this.guestToken'), 'guest token is not sent by the frontend');
 assert_true(str_contains($src, "const start = this.esc(e.start_time || '')"), 'time entries escape legacy start_time values');
 assert_true(str_contains($src, 'this.esc(this.formatDate(date))'), 'time report date groups are escaped');
-assert_true(str_contains($src, 'csvUrl') && str_contains($src, 'this.guestToken'), 'CSV export keeps the guest token');
+assert_true(str_contains($src, 'csvUrl'), 'CSV export URL is built');
 assert_true(str_contains($src, '&quot;') && str_contains($src, '&#39;'), 'attribute escaper handles both quote types');
 assert_true(substr_count($src, 'DOMPurify.sanitize(marked.parse') >= 4, 'all rendered markdown paths sanitize before display/edit');
 
@@ -3024,7 +3190,8 @@ assert_true(str_contains($src, 'ALTER TABLE login_attempts ADD COLUMN email'), '
 assert_true(str_contains($src, 'ALTER TABLE users ADD COLUMN password_reset_required'), 'migration adds password_reset_required to users');
 assert_true(str_contains($src, 'ALTER TABLE time_entries ADD COLUMN finished_at'), 'migration adds finished_at to time_entries');
 assert_true(str_contains($src, 'ALTER TABLE users ADD COLUMN timezone'), 'migration adds timezone to users');
-assert_true(str_contains($src, 'user_version = 13'), 'migration version bumped to 13');
+assert_true(str_contains($src, 'user_version = 14'), 'migration version bumped to 14');
+assert_true(str_contains($src, 'CREATE TABLE IF NOT EXISTS guest_otp_codes'), 'guest OTP codes table migration exists');
 
 // Backend: reorder_projects endpoint
 assert_true(str_contains($src, 'reorder_projects'), 'reorder_projects route exists');
@@ -3206,6 +3373,95 @@ $loadCommentsEnd = strpos($src, 'addComment(cardId) {', $loadCommentsStart);
 $loadCommentsFn = substr($src, $loadCommentsStart, $loadCommentsEnd - $loadCommentsStart);
 assert_true(str_contains($loadCommentsFn, 'this.observeCommentsSeen(cardId)'), 'observer starts after comments render');
 
+// ─── DEV OTP FALLBACK ────────────────────────────────────
+section('Dev OTP Fallback');
+
+// Clear earlier codes so the per-IP rate limit cannot interfere.
+$otpDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$otpDb->exec('DELETE FROM guest_otp_codes');
+
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Dev OTP Guest', 'email' => 'dev-otp@test.com'], 'POST', $adminCsrf);
+$devGuestId = $r['body']['id'];
+
+$r = req('update_smtp_settings', [
+  'smtp_host' => '',
+  'smtp_port' => 587,
+  'smtp_user' => '',
+  'smtp_from_email' => '',
+  'smtp_from_name' => '',
+  'smtp_encryption' => 'tls',
+], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'disable SMTP for dev OTP test');
+
+$devPort = 0;
+for ($p = $TEST_PORT + 4; $p < $TEST_PORT + 20; $p++) {
+  $probe = @fsockopen('localhost', $p);
+  if (!$probe) {
+    $devPort = $p;
+    break;
+  }
+  fclose($probe);
+}
+$devProc = proc_open(
+  sprintf(
+    'TASSSKS_DB_FILE=%s TASSSKS_UPLOAD_DIR=%s TASSSKS_DEV_OTP_LOG=1 php -S localhost:%d -t %s %s/index.php',
+    escapeshellarg($TEST_DB),
+    escapeshellarg($TEST_UPLOAD_DIR),
+    $devPort,
+    escapeshellarg(__DIR__),
+    escapeshellarg(__DIR__)
+  ),
+  [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+  $devPipes
+);
+$devReady = false;
+for ($i = 0; $i < 50; $i++) {
+  $sock = @fsockopen('localhost', $devPort, $errno, $errstr, 0.1);
+  if ($sock) {
+    fclose($sock);
+    $devReady = true;
+    break;
+  }
+  usleep(100_000);
+}
+assert_true($devReady, 'dev OTP server started');
+
+$devCookie = tempnam(sys_get_temp_dir(), 'kanban_dev_otp_');
+$savedBase = $BASE;
+$BASE = "http://localhost:$devPort";
+
+$r = req('auth_status', [], 'GET', '', $devCookie);
+assert_eq(true, $r['body']['guest_login_enabled'], 'dev mode enables guest login without SMTP');
+
+$r = req('guest_otp_request', ['email' => 'dev-otp@test.com'], 'POST', '', $devCookie);
+assert_eq(200, $r['status'], 'dev OTP request succeeds without SMTP');
+
+stream_set_blocking($devPipes[2], false);
+$devOutput = '';
+$devCode = '';
+for ($i = 0; $i < 50; $i++) {
+  $devOutput .= stream_get_contents($devPipes[2]);
+  if (preg_match('/Guest OTP for dev-otp@test\.com: (\d{6})/', $devOutput, $m)) {
+    $devCode = $m[1];
+    break;
+  }
+  usleep(100_000);
+}
+assert_true($devCode !== '', 'dev OTP code is printed to the terminal');
+assert_true(str_contains($devOutput, str_repeat('=', 64)), 'dev OTP is wrapped in a separator');
+
+$r = req('guest_otp_verify', ['email' => 'dev-otp@test.com', 'code' => $devCode], 'POST', '', $devCookie);
+assert_eq(200, $r['status'], 'printed dev OTP code signs the guest in');
+
+$r = req('list_cards', ['project_id' => $adminProjectId], 'GET', '', $devCookie);
+assert_eq(200, $r['status'], 'dev OTP guest session can read the board');
+
+$BASE = $savedBase;
+proc_terminate($devProc);
+proc_close($devProc);
+@unlink($devCookie);
+req('delete_guest', ['id' => $devGuestId], 'POST', $adminCsrf);
+
 // ─── RESULTS ─────────────────────────────────────────────
 echo "\n" . colorBold(str_repeat('=', 80)) . "\n";
 if ($failed === 0) {
@@ -3218,6 +3474,15 @@ echo colorBold("Pass: $passed  Fail: $failed  Total: $total") . "\n";
 echo colorBold(str_repeat('=', 80)) . "\n";
 
 // Cleanup
+@unlink($guestCookie);
+if (!empty($smtpProc)) {
+  proc_terminate($smtpProc);
+  proc_close($smtpProc);
+}
+foreach (glob($smtpSpool . '/*') ?: [] as $file) {
+  @unlink($file);
+}
+@rmdir($smtpSpool);
 proc_terminate($serverProc);
 proc_close($serverProc);
 @unlink($cookieFile);

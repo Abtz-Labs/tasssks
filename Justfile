@@ -19,11 +19,13 @@ start *args:
         fi
     done
     if [ "$mode" = "foreground" ]; then
-        php -d realpath_cache_size=0 -d realpath_cache_ttl=0 -S localhost:$port index.php
+        echo "Dev OTP: guest login codes are printed to this terminal."
+        TASSSKS_DEV_OTP_LOG=1 php -d realpath_cache_size=0 -d realpath_cache_ttl=0 -S localhost:$port index.php
     else
-        php -d realpath_cache_size=0 -d realpath_cache_ttl=0 -S localhost:$port index.php > /dev/null 2>&1 &
+        TASSSKS_DEV_OTP_LOG=1 php -d realpath_cache_size=0 -d realpath_cache_ttl=0 -S localhost:$port index.php > .server.log 2>&1 &
         echo $! > .server.pid
         echo "Server started on port $port (PID: $(cat .server.pid))"
+        echo "Logs: .server.log (guest OTP codes print here)"
     fi
 
 # Stop dev server
