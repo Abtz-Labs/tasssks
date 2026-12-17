@@ -21,7 +21,7 @@ Or directly: `php -S localhost:8080 index.php`
 - **`index.php`** — the entire app. Routes, API handlers, DB schema/migrations, HTML template, CSS, and JS all in one file.
 - **`tests.php`** — API test suite. Spins up a dedicated PHP server on port 8089 with `test.sqlite`. Uses `curl` for HTTP requests. Never touches `kanban.sqlite`.
 - **`.htaccess`** — Apache rewrite rules + sensitive file blocking.
-- API routing: `?action=<name>` query parameter. POST endpoints require `X-CSRF-Token` header (session auth) OR `Authorization: Bearer <token>` header (API token auth — bypasses CSRF).
+- API routing: `?action=<name>` query parameter. State-changing actions are POST-only (405 otherwise; cron endpoints accept sessionless GET with `cron_token`); read-only actions work over GET. POSTs require `X-CSRF-Token` header (session auth) OR `Authorization: Bearer <token>` header (API token auth — bypasses CSRF, not the method allowlist). The router holds the per-action method allowlist — classify new actions there.
 - DB migrations use `PRAGMA user_version` (version-based, sequential). New migrations go at the end of `migrateDatabase()` with `if ($version < N)` guard.
 
 ## API Authentication
