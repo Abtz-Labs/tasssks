@@ -1675,6 +1675,61 @@ assert_eq(403, $httpCode, 'POST with wrong CSRF token rejected');
 $r = req('create_project', ['name' => 'CSRF valid test'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'POST with valid CSRF token accepted');
 
+// ─── SECURITY: METHOD ENFORCEMENT ────────────────────────
+// State-changing actions are POST-only: the SameSite=Lax session cookie
+// rides along on top-level GET navigations, so a GET-reachable mutation
+// would bypass CSRF entirely.
+section('Method Enforcement');
+
+$r = req('get_smtp_settings');
+$cronTokenBefore = $r['body']['cron_token'] ?? '';
+
+foreach (['generate_cron_token', 'auth_logout', 'apply_update', 'check_update'] as $mutatingAction) {
+  $r = req($mutatingAction);
+  assert_eq(405, $r['status'], "GET $mutatingAction rejected with 405");
+}
+
+$r = req('get_smtp_settings');
+assert_eq($cronTokenBefore, $r['body']['cron_token'] ?? '', 'GET generate_cron_token did not rotate the cron token');
+
+$r = req('auth_status');
+assert_eq(true, $r['body']['authenticated'], 'GET auth_logout did not destroy the session');
+
+// Sample card mutation via GET must not mutate either.
+$r = req('create_card', ['column_id' => $colId, 'title' => 'Method enforcement card'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'create card for method enforcement test');
+$methodCardId = $r['body']['id'];
+
+$r = req('delete_card', ['id' => $methodCardId]);
+assert_eq(405, $r['status'], 'GET delete_card rejected with 405');
+
+$r = req('list_cards', ['project_id' => $adminProjectId]);
+assert_eq(200, $r['status'], 'GET list_cards still works');
+assert_true(
+  in_array($methodCardId, array_column($r['body'], 'id')),
+  'GET delete_card did not delete the card'
+);
+
+// POST without CSRF is still rejected; POST with CSRF still works.
+$r = req('generate_cron_token', [], 'POST');
+assert_eq(403, $r['status'], 'POST generate_cron_token without CSRF token rejected');
+
+$r = req('get_smtp_settings');
+assert_eq($cronTokenBefore, $r['body']['cron_token'] ?? '', 'CSRF-less POST did not rotate the cron token');
+
+$r = req('generate_cron_token', [], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'POST generate_cron_token with CSRF token accepted');
+assert_true(!empty($r['body']['token']) && $r['body']['token'] !== $cronTokenBefore, 'POST with CSRF rotated the cron token');
+
+// Read-only actions stay available via GET.
+$r = req('list_projects');
+assert_eq(200, $r['status'], 'GET list_projects still works');
+
+// Cron endpoints: a session GET without cron_token is a mutation attempt
+// (405). The sessionless cron-token GET is covered by the cron tests above.
+$r = req('send_digest');
+assert_eq(405, $r['status'], 'GET send_digest with session but no cron token rejected with 405');
+
 // ─── SECURITY: ATTACHMENT CSRF ───────────────────────────
 section('Attachment CSRF');
 
@@ -2037,6 +2092,10 @@ assert_true(empty($r['body'][0]['token_hash'] ?? ''), 'hash not exposed in list'
 // Use bearer token to access API (no CSRF, no session)
 $r = reqBearer('list_projects', $apiToken);
 assert_eq(200, $r['status'], 'bearer token grants access to list_projects');
+
+// Bearer auth does not exempt mutations from POST-only enforcement.
+$r = reqBearer('generate_cron_token', $apiToken);
+assert_eq(405, $r['status'], 'GET generate_cron_token with bearer auth rejected with 405');
 
 // Use bearer token for POST (no CSRF needed)
 $r = reqBearer('list_api_tokens', $apiToken);
@@ -2650,9 +2709,12 @@ assert_eq('0.5.0', $r['body']['version'], 'version matches expected value');
 assert_true(array_key_exists('update_available', $r['body']), 'auth_status returns update_available field');
 assert_eq(false, $r['body']['update_available'], 'update_available is false initially');
 
-// check_update requires admin (unauthenticated returns 403)
+// check_update requires admin (unauthenticated returns 403). It is
+// POST-only, so fetch a CSRF token for the anonymous session first to
+// reach the admin check instead of the CSRF check.
 $noAuthCookie = tempnam(sys_get_temp_dir(), 'kanban_noauth_');
-$r = req('check_update', [], 'GET', '', $noAuthCookie);
+$r = req('auth_status', [], 'GET', '', $noAuthCookie);
+$r = req('check_update', [], 'POST', $r['body']['csrf_token'] ?? '', $noAuthCookie);
 assert_eq(403, $r['status'], 'check_update requires admin');
 @unlink($noAuthCookie);
 
@@ -2661,7 +2723,7 @@ $r = req('apply_update', [], 'POST', $adminCsrf, $cookieFile);
 assert_eq(400, $r['status'], 'apply_update fails without prior check');
 
 // check_update succeeds for admin (will fail to fetch from GitHub in test, but endpoint works)
-$r = req('check_update', [], 'GET', '', $cookieFile);
+$r = req('check_update', [], 'POST', $adminCsrf, $cookieFile);
 assert_true(in_array($r['status'], [200, 502]), 'check_update returns 200 or 502 (network)');
 
 // GITHUB_RAW_URL defined in CONFIGURATION section (before API router)
