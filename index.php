@@ -979,6 +979,10 @@ $action = $_GET['action'] ?? '';
 
 // Handle ping before initDatabase() so DB errors are caught
 if ($action === 'ping') {
+  if (!in_array($_SERVER['REQUEST_METHOD'], ['GET', 'HEAD'], true)) {
+    header('Allow: GET, HEAD');
+    jsonResponse(['error' => 'Method not allowed'], 405);
+  }
   if (file_exists(DB_FILE)) {
     jsonResponse(['status' => 'pong']);
   } elseif (is_writable(dirname(DB_FILE))) {
@@ -1018,9 +1022,71 @@ if (str_starts_with($authHeader, 'Bearer ')) {
 }
 
 if ($action) {
-  if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$_tokenAuth && !in_array($action, ['auth_login', 'auth_setup', 'guest_otp_request', 'guest_otp_verify'])) {
-    verifyCsrf();
+  // Per-action method allowlist. Every state-changing action is POST-only:
+  // the session cookie is SameSite=Lax, so it rides along on top-level GET
+  // navigations, and a GET-reachable mutation would need no CSRF token.
+  // Session-authenticated POSTs (mutations and reads alike, as before)
+  // require the CSRF header; Bearer-token auth is exempt, as before, but
+  // is still bound by the method allowlist.
+  $readOnlyActions = [
+    'auth_status', 'list_api_tokens', 'team_list', 'list_projects',
+    'guest_project_info', 'list_columns', 'list_cards', 'list_tags',
+    'list_comments', 'unread_counts', 'list_guests', 'guest_watch_status',
+    'list_webhooks', 'list_watchers', 'get_notification_settings',
+    'get_smtp_settings', 'list_time_entries', 'time_report',
+  ];
+  $postOnlyActions = [
+    'auth_setup', 'auth_login', 'auth_logout', 'account_update',
+    'regenerate_recovery_key', 'create_api_token', 'revoke_api_token',
+    'team_add', 'team_remove', 'team_update_role', 'team_reset_password',
+    'auth_set_app_name', 'auth_set_locale', 'create_project',
+    'update_project', 'delete_project', 'guest_set_timezone',
+    'reorder_projects', 'create_column', 'update_column', 'delete_column',
+    'move_all_cards', 'reorder_columns', 'create_card', 'update_card',
+    'delete_card', 'move_card', 'create_tag', 'update_tag', 'delete_tag',
+    'toggle_card_tag', 'create_comment', 'update_comment', 'delete_comment',
+    'mark_comments_seen', 'upload_attachment', 'delete_attachment',
+    'guest_otp_request', 'guest_otp_verify', 'create_guest', 'update_guest',
+    'delete_guest', 'guest_watch', 'guest_unwatch', 'create_webhook',
+    'update_webhook', 'delete_webhook', 'toggle_webhook', 'test_webhook',
+    'watch', 'unwatch', 'update_notification_settings',
+    'update_smtp_settings', 'test_smtp', 'generate_cron_token',
+    'create_time_entry', 'update_time_entry', 'delete_time_entry',
+    'check_update', 'apply_update',
+  ];
+  // Cron endpoints are state-changing but sessionless by design: a request
+  // carrying cron_token authenticates with that token (verifyCronAuth), so
+  // the documented curl GET keeps working without a session or CSRF token.
+  // Without cron_token they fall back to admin session auth and are
+  // POST-only + CSRF like every other mutation. A bogus cron_token never
+  // falls back to the session: verifyCronAuth rejects it before any work.
+  $cronActions = ['send_notifications', 'send_digest'];
+  $method = $_SERVER['REQUEST_METHOD'];
+  if (in_array($action, $cronActions, true) && !empty($_GET['cron_token'])) {
+    if (!in_array($method, ['GET', 'POST'], true)) {
+      header('Allow: GET, POST');
+      jsonResponse(['error' => 'Method not allowed'], 405);
+    }
+  } elseif (in_array($action, $postOnlyActions, true) || in_array($action, $cronActions, true)) {
+    if ($method !== 'POST') {
+      header('Allow: POST');
+      jsonResponse(['error' => 'Method not allowed'], 405);
+    }
+    // Pre-auth actions have no authenticated session to forge yet and stay
+    // CSRF-exempt as before; they are still POST-only now.
+    if (!$_tokenAuth && !in_array($action, ['auth_login', 'auth_setup', 'guest_otp_request', 'guest_otp_verify'], true)) {
+      verifyCsrf();
+    }
+  } elseif (in_array($action, $readOnlyActions, true)) {
+    if (!in_array($method, ['GET', 'HEAD', 'POST'], true)) {
+      header('Allow: GET, HEAD, POST');
+      jsonResponse(['error' => 'Method not allowed'], 405);
+    }
+    if ($method === 'POST' && !$_tokenAuth) {
+      verifyCsrf();
+    }
   }
+  // Unknown actions fall through to the dispatch default (404).
   match ($action) {
     // Auth
     'auth_status' => apiAuthStatus(),
@@ -1154,16 +1220,14 @@ function apiAuthStatus(): void
   $localeRow = $db->query("SELECT value FROM settings WHERE key = 'locale'")->fetch();
   $user = getCurrentUser();
 
-  // Check for updates: clear flag if local version already matches latest
+  // Check for updates. Read-only: a stale flag is ignored once the local
+  // version catches up, and apply_update clears it; never write here.
   $updateAvailable = false;
   $latestVersionRow = $db->query("SELECT value FROM settings WHERE key = 'latest_version'")->fetch();
-  if ($latestVersionRow && $latestVersionRow['value']) {
-    if (version_compare(APP_VERSION, $latestVersionRow['value'], '>=')) {
-      $db->exec("DELETE FROM settings WHERE key = 'update_available'");
-    } else {
-      $flag = $db->query("SELECT value FROM settings WHERE key = 'update_available'")->fetch();
-      $updateAvailable = $flag && $flag['value'] === '1';
-    }
+  if ($latestVersionRow && $latestVersionRow['value']
+      && version_compare(APP_VERSION, $latestVersionRow['value'], '<')) {
+    $flag = $db->query("SELECT value FROM settings WHERE key = 'update_available'")->fetch();
+    $updateAvailable = $flag && $flag['value'] === '1';
   }
 
   $guestEmail = getGuestSessionEmail();
@@ -7655,7 +7719,7 @@ if (isset($_GET['file'])) {
               // Auto-check for updates (fire-and-forget, admin only)
               if (this.user.role === 'admin') {
                 setTimeout(() => {
-                  this.api('check_update').done(res => {
+                  this.api('check_update', {}, 'POST').done(res => {
                     this.updateAvailable = res.update_available;
                     this.appVersion = res.current_version;
                     this._updateSettingsBadge();
@@ -10215,7 +10279,7 @@ if (isset($_GET['file'])) {
           const $info = $('#update-info');
           $info.html('<p class="text-sm text-light">Checking...</p>');
           $('#apply-update-btn').addClass('hidden');
-          this.api('check_update').done((res) => {
+          this.api('check_update', {}, 'POST').done((res) => {
             if (res.update_available) {
               $info.html(`<p class="text-sm">A new version is available: <strong>#${res.latest_version}</strong></p>
                     <p class="text-xs text-light mt-1">Last checked: ${this.formatDateTime(res.last_checked)}</p>`);

@@ -202,6 +202,8 @@ Bearer token auth bypasses CSRF checks — no session cookie or `X-CSRF-Token` h
 
 Tokens can be revoked at any time from the Account menu. The raw token is shown only once at creation — store it securely.
 
+State-changing actions (including `check_update` and `auth_logout`) require `POST` and return `405` for other methods, with or without a token; read-only actions work over `GET`. The only exception is the cron endpoints (`send_notifications`, `send_digest`), which accept the documented sessionless `GET` when authenticated with `cron_token`.
+
 ### Health Check
 
 The `ping` endpoint returns a simple health status. No authentication required.
