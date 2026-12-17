@@ -8,16 +8,28 @@ RewriteRule ^uploads/ - [F,L]
 RewriteCond %{REQUEST_FILENAME} !-f
 RewriteRule ^ index.php [L]
 
-<FilesMatch "\.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$">
+<FilesMatch "(?i)\.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$">
     Require all denied
 </FilesMatch>
 
-<FilesMatch "\.(env|bak)$">
+<FilesMatch "(?i)^tasssks\.sqlite">
+    Require all denied
+</FilesMatch>
+
+<FilesMatch "(?i)\.(env|bak|orig|swp)$">
+    Require all denied
+</FilesMatch>
+
+<FilesMatch "(?i)^\.env($|[.\-_].*)?$">
+    Require all denied
+</FilesMatch>
+
+<FilesMatch "~$">
     Require all denied
 </FilesMatch>
 
 RewriteRule \.git - [F,L]
 
-<Files "tests.php">
+<FilesMatch "(?i)^(tests\.php|\.server\.(log|pid)|\.htaccess|\.htpasswd)$">
     Require all denied
-</Files>
+</FilesMatch>
