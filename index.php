@@ -180,11 +180,13 @@ function initDatabase(): void
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             card_id INTEGER NOT NULL,
             user_id INTEGER,
+            guest_id INTEGER,
             author_name TEXT NOT NULL,
             content TEXT NOT NULL,
             created_at TEXT DEFAULT (datetime('now')),
             FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE CASCADE,
-            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL,
+            FOREIGN KEY (guest_id) REFERENCES guests(id) ON DELETE SET NULL
         );
         CREATE TABLE IF NOT EXISTS last_seen (
             user_id INTEGER NOT NULL,
@@ -455,7 +457,17 @@ function migrateDatabase(PDO $db): void
     $db->exec("CREATE INDEX IF NOT EXISTS idx_guest_otp_email ON guest_otp_codes(email, created_at)");
   }
 
-  $db->exec('PRAGMA user_version = 14');
+  // Version 14 -> 15: guest comment ownership by guest ID (not display name).
+  // Legacy guest comments keep guest_id NULL and are not guest-editable.
+  if ($version < 15) {
+    $cols = $db->query("PRAGMA table_info(comments)")->fetchAll(PDO::FETCH_COLUMN, 1);
+    if (!in_array('guest_id', $cols)) {
+      $db->exec("ALTER TABLE comments ADD COLUMN guest_id INTEGER REFERENCES guests(id) ON DELETE SET NULL");
+    }
+    $db->exec("CREATE INDEX IF NOT EXISTS idx_comments_guest ON comments(guest_id)");
+  }
+
+  $db->exec('PRAGMA user_version = 15');
 }
 
 // ============================================================================
@@ -688,6 +700,7 @@ function getGuestProjects(string $email): array
   $stmt = $db->prepare("
         SELECT p.id, p.name, p.slug, p.created_at, p.guest_can_create_cards,
                p.guest_can_sort_cards, p.guest_can_view_time,
+               g.id AS guest_id, g.can_comment AS guest_can_comment,
                g.name AS guest_name, g.timezone AS guest_timezone
         FROM guests g
         JOIN projects p ON g.project_id = p.id
@@ -704,6 +717,8 @@ function getGuestProjects(string $email): array
     $row['guest_can_create_cards'] = (int) $row['guest_can_create_cards'];
     $row['guest_can_sort_cards'] = (int) $row['guest_can_sort_cards'];
     $row['guest_can_view_time'] = (int) $row['guest_can_view_time'];
+    $row['guest_id'] = (int) $row['guest_id'];
+    $row['guest_can_comment'] = (int) $row['guest_can_comment'];
     $row['guest_has_email'] = true;
     $row['timezone'] = $row['guest_timezone'] ?? '';
     unset($row['guest_timezone']);
@@ -2463,8 +2478,8 @@ function apiCreateComment(): void
   $guest = getGuestInfo($row['project_id']);
   if ($guest) {
     if (!$guest['can_comment']) jsonResponse(['error' => 'No comment permission'], 403);
-    $stmt = $db->prepare("INSERT INTO comments (card_id, author_name, content) VALUES (?, ?, ?)");
-    $stmt->execute([$cardId, $guest['name'], $content]);
+    $stmt = $db->prepare("INSERT INTO comments (card_id, guest_id, author_name, content) VALUES (?, ?, ?, ?)");
+    $stmt->execute([$cardId, $guest['id'], $guest['name'], $content]);
     $commentId = (int) $db->lastInsertId();
     $actorName = $guest['name'];
     $actorId = null;
@@ -2496,7 +2511,15 @@ function verifyCommentOwnership(array $comment, string $projectId): void
     jsonResponse(['error' => 'You can only modify your own comments'], 403);
   }
   $guest = getGuestInfo($projectId);
-  if (!$guest || $comment['author_name'] !== $guest['name']) {
+  if (!$guest) {
+    jsonResponse(['error' => 'You can only modify your own comments'], 403);
+  }
+  if (empty($guest['can_comment'])) {
+    jsonResponse(['error' => 'No comment permission'], 403);
+  }
+  // Authorize by guest ID only: display names are not unique, and legacy
+  // guest comments (guest_id NULL) are not editable/deletable by guests.
+  if (!empty($comment['user_id']) || empty($comment['guest_id']) || (int) $comment['guest_id'] !== (int) $guest['id']) {
     jsonResponse(['error' => 'You can only modify your own comments'], 403);
   }
 }
@@ -9145,9 +9168,10 @@ if (isset($_GET['file'])) {
             card_id: cardId
           }).done(comments => {
             try {
-              const currentAuthor = this.isGuest ? this.guestName : (this.user?.name || 'Unknown');
               const html = comments.length ? comments.map(c => {
-                const isOwn = c.author_name === currentAuthor;
+                const isOwn = this.isGuest
+                  ? (!!this.currentProject?.guest_can_comment && c.guest_id != null && Number(c.guest_id) === Number(this.currentProject.guest_id))
+                  : (c.user_id != null && Number(c.user_id) === Number(this.user?.id));
                 const safeContent = c.content || '';
                 const rendered = DOMPurify.sanitize(marked.parse(safeContent), {
                   ADD_ATTR: ['target']
