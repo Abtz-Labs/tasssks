@@ -307,6 +307,29 @@ For production, use Apache or Nginx with PHP-FPM. The key security consideration
   TASSSKS_FORCE_HTTPS=1 php -S localhost:2020 index.php
   ```
 
+- **Client IP behind Cloudflare.** Login and guest-OTP throttling is keyed
+  by client IP (15 attempts per IP+email pair, 50 per email, and 50 per IP,
+  per 15 minutes). By default the client IP is the connection's
+  `REMOTE_ADDR` and proxy headers are ignored — so if the app sits behind
+  Cloudflare and the origin only sees Cloudflare edge IPs, all visitors
+  share one throttle bucket. If (and only if) your origin accepts traffic
+  exclusively from Cloudflare, set `TASSSKS_TRUST_PROXY=cloudflare` (the
+  value `1` is an alias) to key throttling by the `CF-Connecting-IP`
+  header instead; an invalid header value falls back to `REMOTE_ADDR`,
+  and `X-Forwarded-For` is never trusted.
+
+  ```bash
+  TASSSKS_TRUST_PROXY=cloudflare php -S localhost:2020 index.php
+  # Apache: SetEnv TASSSKS_TRUST_PROXY cloudflare
+  # Nginx:  fastcgi_param TASSSKS_TRUST_PROXY cloudflare;
+  ```
+
+  > **Warning:** only enable this when the origin is reachable *only*
+  > through Cloudflare (for example, firewall rules allowing just
+  > Cloudflare's IP ranges, or Authenticated Origin Pulls). If anyone can
+  > reach the origin directly, they can send a forged `CF-Connecting-IP`
+  > header to evade per-IP throttling or to get another IP throttled.
+
 - **Deny direct file access.** The application blocks requests to SQLite files,
   WAL/SHM/journal sidecars, `.env`, `.git`, `tests.php`, and the upload
   directory internally, but your web server should also enforce this as a
