@@ -12,7 +12,7 @@ RewriteRule ^ index.php [L]
     Require all denied
 </FilesMatch>
 
-<FilesMatch "\.(env|bak)$">
+<FilesMatch "(\.(env|bak|log|pid)$|^\.server\.)">
     Require all denied
 </FilesMatch>
 
