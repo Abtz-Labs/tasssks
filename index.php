@@ -28,7 +28,8 @@ if (php_sapi_name() === 'cli-server') {
   if ($uri !== '/' && $uri !== '' && file_exists(__DIR__ . $uri)) {
     if (
       preg_match('/\.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$/i', $uri)
-      || preg_match('/\.(env|git|htaccess|htpasswd|bak)$/i', $uri)
+      || preg_match('/\.(env|git|htaccess|htpasswd|bak|log|pid)$/i', $uri)
+      || preg_match('#(^|/)\.server(\.|$)#i', $uri)
       || str_contains($uri, '/.git')
     ) {
       http_response_code(403);
@@ -467,7 +468,8 @@ $requestUri = $_SERVER['REQUEST_URI'] ?? '';
 $requestPath = strtolower(parse_url($requestUri, PHP_URL_PATH));
 if (
   preg_match('/\.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$/i', $requestPath)
-  || preg_match('/\.(env|git|htaccess|htpasswd|bak)$/i', $requestPath)
+  || preg_match('/\.(env|git|htaccess|htpasswd|bak|log|pid)$/i', $requestPath)
+  || preg_match('#(^|/)\.server(\.|$)#i', $requestPath)
   || str_contains($requestPath, '/.git/')
   || $requestPath === '/tests.php'
   || str_starts_with($requestPath, '/uploads/')
@@ -2733,6 +2735,7 @@ function apiGuestOtpRequest(): void
   $projectNames = array_unique($stmt->fetchAll(PDO::FETCH_COLUMN));
 
   if ($projectNames) {
+    $smtpSent = false;
     if ($smtp['smtp_host']) {
       $body = "Your Tasssks login code is: $code\n\n";
       $body .= "This code expires in 10 minutes and can be used once.\n\n";
@@ -2740,11 +2743,15 @@ function apiGuestOtpRequest(): void
       $body .= "If you did not request this code, you can ignore this email.";
 
       $result = sendSmtpEmail($smtp, $email, 'Tasssks - Guest login code', $body);
-      if ($result !== true) {
+      if ($result === true) {
+        $smtpSent = true;
+      } else {
         error_log("Guest OTP email failed for $email: $result");
       }
     }
-    if ($devOtp) {
+    // Dev fallback only: never write a plaintext code to the log when the
+    // email was actually delivered.
+    if ($devOtp && !$smtpSent) {
       logDevOtp($email, $code);
     }
   }
@@ -3233,7 +3240,26 @@ function apiUpdateNotificationSettings(): void
 
 function isDevOtpEnabled(): bool
 {
-  return getenv('TASSSKS_DEV_OTP_LOG') === '1';
+  $setting = getenv('TASSSKS_DEV_OTP_LOG');
+  // 'force' is the explicit opt-in for non-localhost dev setups (tunnels,
+  // containers); plain '1' is honored only for loopback requests so a stray
+  // env var on a production host cannot start logging plaintext OTPs.
+  if ($setting === 'force') return true;
+  if ($setting !== '1') return false;
+
+  $host = strtolower(trim($_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? ''));
+  if (str_starts_with($host, '[')) {
+    $host = substr($host, 1, (int) strpos($host, ']') - 1); // [::1]:8080
+  } else {
+    $host = explode(':', $host)[0];
+  }
+  if (!in_array(rtrim($host, '.'), ['localhost', '127.0.0.1', '::1'], true)) {
+    return false;
+  }
+  // Host is client-controlled; also require a loopback peer when known so
+  // a spoofed "Host: localhost" against a public origin does not enable it.
+  $remote = $_SERVER['REMOTE_ADDR'] ?? '';
+  return $remote === '' || in_array($remote, ['127.0.0.1', '::1'], true);
 }
 
 function logDevOtp(string $email, string $code): void
