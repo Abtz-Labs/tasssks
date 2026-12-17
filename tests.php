@@ -9,6 +9,7 @@ error_reporting(E_ALL & ~E_DEPRECATED);
 
 $TEST_PORT = 8089;
 $TEST_DB = __DIR__ . '/test.sqlite';
+$TEST_SETUP_TOKEN_FILE = dirname($TEST_DB) . '/setup-token.txt';
 $TEST_UPLOAD_DIR = sys_get_temp_dir() . '/kanban_test_uploads_' . getmypid();
 $BASE = "http://localhost:$TEST_PORT";
 $passed = 0;
@@ -20,6 +21,7 @@ $cookieFile = tempnam(sys_get_temp_dir(), 'kanban_test_');
 @unlink($TEST_DB . '-wal');
 @unlink($TEST_DB . '-shm');
 @unlink($TEST_DB . '-journal');
+@unlink($TEST_SETUP_TOKEN_FILE);
 @mkdir($TEST_UPLOAD_DIR, 0755, true);
 
 // Start a dedicated test server
@@ -294,9 +296,30 @@ $r = req('auth_status');
 assert_eq(200, $r['status'], 'auth_status returns 200');
 assert_true($r['body']['needs_setup'], 'needs_setup is true with no users');
 assert_eq(false, $r['body']['authenticated'], 'not authenticated initially');
+assert_true($r['body']['setup_token_available'], 'setup token is available on first run');
+assert_true(file_exists($TEST_SETUP_TOKEN_FILE), 'setup token file created next to the DB');
+assert_eq(0600, fileperms($TEST_SETUP_TOKEN_FILE) & 0777, 'setup token file is 0600');
+$setupToken = trim((string) file_get_contents($TEST_SETUP_TOKEN_FILE));
+assert_eq(32, strlen($setupToken), 'setup token is 32 chars');
+
+// The token file must never be web-readable, even in the web root.
+$ch = curl_init("$BASE/setup-token.txt");
+curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+$tokenFileBody = (string) curl_exec($ch);
+$tokenFileCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+curl_close($ch);
+assert_eq(403, $tokenFileCode, 'setup-token.txt blocked over HTTP');
+assert_true(!str_contains($tokenFileBody, $setupToken), 'setup token not leaked over HTTP');
 
 $r = req('auth_setup', ['name' => 'Admin', 'email' => 'admin@test.com', 'password' => 'admin123'], 'POST');
-assert_eq(200, $r['status'], 'setup succeeds');
+assert_eq(403, $r['status'], 'setup without token rejected');
+
+$r = req('auth_setup', ['name' => 'Admin', 'email' => 'admin@test.com', 'password' => 'admin123', 'setup_token' => 'wrong-token'], 'POST');
+assert_eq(403, $r['status'], 'setup with wrong token rejected');
+
+$r = req('auth_setup', ['name' => 'Admin', 'email' => 'admin@test.com', 'password' => 'admin123', 'setup_token' => $setupToken], 'POST');
+assert_eq(200, $r['status'], 'setup succeeds with correct token');
+assert_true(!file_exists($TEST_SETUP_TOKEN_FILE), 'setup token file deleted after setup');
 assert_true(!empty($r['body']['csrf_token']), 'returns CSRF token');
 assert_true(!empty($r['body']['recovery_key']), 'setup returns recovery key');
 assert_eq(32, strlen($r['body']['recovery_key']), 'recovery key is 32 chars');
@@ -311,6 +334,115 @@ assert_eq(false, $r['body']['guest_login_enabled'], 'guest email login is disabl
 
 $r = req('auth_setup', ['name' => 'Dup', 'email' => 'dup@test.com', 'password' => '123456'], 'POST');
 assert_eq(400, $r['status'], 'cannot run setup again');
+
+// ─── SETUP TOKEN (ENV) / CONCURRENT SETUP ───────────────────
+// Fresh instance with TASSSKS_SETUP_TOKEN set: no token file is created, and
+// concurrent setup attempts (multi-worker server) create exactly one admin.
+section('Setup Token (env) / Concurrent Setup');
+
+$raceDir = sys_get_temp_dir() . '/tasssks_test_setup_race_' . getmypid();
+@mkdir($raceDir, 0755, true);
+$raceDb = $raceDir . '/test.sqlite';
+$racePort = $TEST_PORT + 3;
+$raceToken = bin2hex(random_bytes(16));
+$raceProc = proc_open(
+  sprintf(
+    'PHP_CLI_SERVER_WORKERS=4 TASSSKS_SETUP_TOKEN=%s TASSSKS_DB_FILE=%s TASSSKS_UPLOAD_DIR=%s exec php -S localhost:%d -t %s %s/index.php',
+    escapeshellarg($raceToken),
+    escapeshellarg($raceDb),
+    escapeshellarg($raceDir),
+    $racePort,
+    escapeshellarg(__DIR__),
+    escapeshellarg(__DIR__)
+  ),
+  [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+  $racePipes
+);
+$raceReady = false;
+for ($i = 0; $i < 50; $i++) {
+  $sock = @fsockopen('localhost', $racePort, $errno, $errstr, 0.1);
+  if ($sock) {
+    fclose($sock);
+    $raceReady = true;
+    break;
+  }
+  usleep(100_000);
+}
+assert_true($raceReady, 'concurrent-setup test server started');
+
+$raceReq = function (string $action, array $data = [], string $method = 'GET') use ($racePort): array {
+  $ch = curl_init("http://localhost:$racePort/?action=$action");
+  curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+  if ($method === 'POST') {
+    curl_setopt($ch, CURLOPT_POST, true);
+    curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($data));
+    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
+  }
+  $body = (string) curl_exec($ch);
+  $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+  curl_close($ch);
+  return ['status' => $code, 'body' => json_decode($body, true) ?? []];
+};
+
+$r = $raceReq('auth_status');
+assert_true($r['body']['needs_setup'], 'env-token instance needs setup');
+assert_true($r['body']['setup_token_available'], 'env setup token reported available');
+assert_true(!file_exists($raceDir . '/setup-token.txt'), 'no token file created when env token is set');
+
+$r = $raceReq('auth_setup', ['name' => 'Racer', 'email' => 'racer0@test.com', 'password' => 'admin123'], 'POST');
+assert_eq(403, $r['status'], 'env-token setup without token rejected');
+$r = $raceReq('auth_setup', ['name' => 'Racer', 'email' => 'racer0@test.com', 'password' => 'admin123', 'setup_token' => 'wrong-token'], 'POST');
+assert_eq(403, $r['status'], 'env-token setup with wrong token rejected');
+
+$multi = curl_multi_init();
+$handles = [];
+for ($i = 0; $i < 6; $i++) {
+  $ch = curl_init("http://localhost:$racePort/?action=auth_setup");
+  curl_setopt_array($ch, [
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_POST => true,
+    CURLOPT_POSTFIELDS => json_encode([
+      'name' => "Racer $i",
+      'email' => "racer$i@test.com",
+      'password' => 'admin123',
+      'setup_token' => $raceToken,
+    ]),
+    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
+  ]);
+  curl_multi_add_handle($multi, $ch);
+  $handles[] = $ch;
+}
+do {
+  $multiStatus = curl_multi_exec($multi, $running);
+  if ($running) {
+    curl_multi_select($multi, 1.0);
+  }
+} while ($running && $multiStatus === CURLM_OK);
+$raceCodes = [];
+foreach ($handles as $ch) {
+  $raceCodes[] = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+  curl_multi_remove_handle($multi, $ch);
+  curl_close($ch);
+}
+curl_multi_close($multi);
+assert_eq(1, count(array_filter($raceCodes, fn($c) => $c === 200)), 'exactly one concurrent setup succeeds');
+assert_eq(5, count(array_filter($raceCodes, fn($c) => $c === 400)), 'losing concurrent setups rejected as already completed');
+
+$racePdo = new PDO('sqlite:' . $raceDb, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+assert_eq(1, (int) $racePdo->query("SELECT COUNT(*) FROM users")->fetchColumn(), 'concurrent setup created exactly one user');
+assert_eq(1, (int) $racePdo->query("SELECT COUNT(*) FROM users WHERE role = 'admin'")->fetchColumn(), 'concurrent setup created exactly one admin');
+$racePdo = null;
+
+$r = $raceReq('auth_setup', ['name' => 'Late', 'email' => 'late@test.com', 'password' => 'admin123', 'setup_token' => $raceToken], 'POST');
+assert_eq(400, $r['status'], 'setup after concurrent winner rejected even with token');
+
+proc_terminate($raceProc);
+proc_close($raceProc);
+@unlink($raceDb);
+@unlink($raceDb . '-wal');
+@unlink($raceDb . '-shm');
+@unlink($raceDb . '-journal');
+@rmdir($raceDir);
 
 // ─── HEALTH ──────────────────────────────────────────────
 section('Health Check');
@@ -1416,6 +1548,7 @@ $sensitiveFiles = [
   '.git/config',
   'index.php.bak',
   'tests.php',
+  'setup-token.txt',
 ];
 foreach ($sensitiveFiles as $f) {
   $ch = curl_init();
@@ -3103,6 +3236,7 @@ assert_true(str_contains($src, 'testWebhook('), 'testWebhook function defined');
 assert_true(str_contains($src, "webhook-bot-token") && str_contains($src, "webhook-chat-id"), 'Telegram fields (bot-token, chat-id) exist in form');
 assert_true(str_contains($src, "webhook-slack-template"), 'Slack template field exists in form');
 assert_true(str_contains($src, "form-group-hint"), 'form-group-hint CSS class used for setup instructions');
+assert_true(str_contains($src, 'id="setup-token"'), 'setup form has a setup token field');
 assert_true(str_contains($src, "update_webhook") && str_contains($src, "test_webhook"), 'update_webhook and test_webhook API routes registered');
 assert_true(str_contains($src, 'apiUpdateWebhook'), 'apiUpdateWebhook function defined');
 assert_true(str_contains($src, 'apiTestWebhook'), 'apiTestWebhook function defined');
@@ -3492,6 +3626,7 @@ proc_close($serverProc);
 @unlink($TEST_DB . '-wal');
 @unlink($TEST_DB . '-shm');
 @unlink($TEST_DB . '-journal');
+@unlink($TEST_SETUP_TOKEN_FILE);
 if (is_dir($TEST_UPLOAD_DIR)) {
   $files = new RecursiveIteratorIterator(
     new RecursiveDirectoryIterator($TEST_UPLOAD_DIR, RecursiveDirectoryIterator::SKIP_DOTS),
