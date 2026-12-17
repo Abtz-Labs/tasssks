@@ -631,7 +631,7 @@ function getCurrentUser(): ?array
   $userId = $_SESSION['user_id'] ?? null;
   if (!$userId) return null;
   $db = getDb();
-  $stmt = $db->prepare("SELECT id, name, email, role, timezone, session_version FROM users WHERE id = ?");
+  $stmt = $db->prepare("SELECT id, name, email, role, timezone, session_version, password_reset_required FROM users WHERE id = ?");
   $stmt->execute([$userId]);
   $user = $stmt->fetch();
   if (!$user) return null;
@@ -642,6 +642,7 @@ function getCurrentUser(): ?array
     return null;
   }
   unset($user['session_version']);
+  $user['password_reset_required'] = (int) ($user['password_reset_required'] ?? 0);
   return $user;
 }
 
@@ -723,8 +724,36 @@ function isProjectOwner(string $projectId): bool
   return (bool) $stmt->fetch();
 }
 
+// A user who must change their password (admin-issued temporary password or
+// recovery-key login) gets no other privilege until the change is done. The
+// flag is read fresh from the DB (via getCurrentUser / the token user), with
+// the session marker as a belt-and-braces fallback for the login request
+// that set it.
+function passwordResetPending(?array $user = null): bool
+{
+  $user = $user ?? getCurrentUser();
+  if (!$user) return false;
+  if ((int) ($user['password_reset_required'] ?? 0) === 1) return true;
+  return empty($GLOBALS['_tokenAuth'])
+    && !empty($_SESSION['password_reset_required'])
+    && (int) ($_SESSION['password_reset_user_id'] ?? 0) === (int) $user['id'];
+}
+
+function enforcePasswordResetGate(): void
+{
+  if (passwordResetPending()) {
+    jsonResponse([
+      'error' => 'Password change required',
+      'code' => 'password_reset_required',
+      'password_reset' => true,
+    ], 403);
+  }
+}
+
 function requireAccess(string $projectId): void
 {
+  // A reset-pending user must not fall through to guest access either.
+  enforcePasswordResetGate();
   if (!isAuthenticated() && !isGuest($projectId)) {
     jsonResponse(['error' => 'Unauthorized'], 401);
   }
@@ -732,6 +761,7 @@ function requireAccess(string $projectId): void
 
 function requireTimeAccess(string $projectId): void
 {
+  enforcePasswordResetGate();
   if (isAuthenticated()) return;
 
   if (!isGuest($projectId)) {
@@ -749,6 +779,7 @@ function requireTimeAccess(string $projectId): void
 
 function requireOwner(string $projectId): void
 {
+  enforcePasswordResetGate();
   if (!isAuthenticated()) {
     jsonResponse(['error' => 'Unauthorized'], 401);
   }
@@ -757,10 +788,13 @@ function requireOwner(string $projectId): void
   }
 }
 
-function requireAuth(): void
+function requireAuth(bool $allowPasswordResetPending = false): void
 {
   if (!isAuthenticated()) {
     jsonResponse(['error' => 'Unauthorized'], 401);
+  }
+  if (!$allowPasswordResetPending) {
+    enforcePasswordResetGate();
   }
 }
 
@@ -769,6 +803,7 @@ function requireAdmin(): void
   if (!isAdmin()) {
     jsonResponse(['error' => 'Forbidden'], 403);
   }
+  enforcePasswordResetGate();
 }
 
 // ============================================================================
@@ -1003,14 +1038,19 @@ if (str_starts_with($authHeader, 'Bearer ')) {
   $stmt->execute([$hash]);
   $tokenRow = $stmt->fetch();
   if ($tokenRow) {
-    $userStmt = $db->prepare("SELECT id, name, email, role, timezone FROM users WHERE id = ?");
+    $userStmt = $db->prepare("SELECT id, name, email, role, timezone, password_reset_required FROM users WHERE id = ?");
     $userStmt->execute([$tokenRow['user_id']]);
     $tokenUser = $userStmt->fetch();
     if (!$tokenUser) {
       jsonResponse(['error' => 'Invalid API token'], 401);
     }
+    $tokenUser['password_reset_required'] = (int) ($tokenUser['password_reset_required'] ?? 0);
     $GLOBALS['_tokenUser'] = $tokenUser;
     $_tokenAuth = true;
+    $GLOBALS['_tokenAuth'] = true;
+    // API tokens confer no privilege while a password reset is pending; the
+    // password change itself must happen in an interactive session.
+    enforcePasswordResetGate();
     $db->prepare("UPDATE api_tokens SET last_used_at = datetime('now') WHERE token_hash = ?")->execute([$hash]);
   } else {
     jsonResponse(['error' => 'Invalid API token'], 401);
@@ -1020,6 +1060,13 @@ if (str_starts_with($authHeader, 'Bearer ')) {
 if ($action) {
   if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$_tokenAuth && !in_array($action, ['auth_login', 'auth_setup', 'guest_otp_request', 'guest_otp_verify'])) {
     verifyCsrf();
+  }
+  // While a forced password reset is pending, only checking status, logging
+  // in/out, and changing the password are allowed. Everything else — reads,
+  // mutations, token minting, guest OTP, cron/update actions — is refused
+  // server-side, regardless of what the frontend shows.
+  if (!in_array($action, ['auth_status', 'auth_login', 'auth_logout', 'account_update'], true)) {
+    enforcePasswordResetGate();
   }
   match ($action) {
     // Auth
@@ -1178,6 +1225,7 @@ function apiAuthStatus(): void
     'needs_setup' => needsSetup(),
     'authenticated' => $user !== null,
     'user' => $user,
+    'password_reset' => passwordResetPending($user),
     'guest_authenticated' => $guestEmail !== null,
     'guest_name' => $guestProjects[0]['guest_name'] ?? null,
     'guest_projects' => $guestProjects,
@@ -1393,9 +1441,17 @@ function apiAuthSetLocale(): void
 
 function apiAccountUpdate(): void
 {
-  requireAuth();
+  requireAuth(true);
   $user = getCurrentUser();
   $input = getInput();
+  $resetPending = passwordResetPending($user);
+  if ($resetPending && empty($input['password'])) {
+    jsonResponse([
+      'error' => 'Password change required',
+      'code' => 'password_reset_required',
+      'password_reset' => true,
+    ], 403);
+  }
 
   $name = trim($input['name'] ?? '');
   $email = trim(strtolower($input['email'] ?? ''));
@@ -1404,6 +1460,13 @@ function apiAccountUpdate(): void
   $timezone = array_key_exists('timezone', $input)
     ? trim((string) $input['timezone'])
     : ($user['timezone'] ?? '');
+  if ($resetPending) {
+    // Only the password may change while a reset is pending; keep the
+    // stored profile values whatever the request sent.
+    $name = $user['name'];
+    $email = $user['email'];
+    $timezone = $user['timezone'] ?? '';
+  }
 
   if (!$name) jsonResponse(['error' => 'Name is required'], 400);
   if (!$email || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -1446,9 +1509,7 @@ function apiAccountUpdate(): void
     $hash = password_hash($password, PASSWORD_BCRYPT);
     $db->prepare("UPDATE users SET name = ?, email = ?, timezone = ?, password_hash = ?, session_version = session_version + 1, password_reset_required = 0 WHERE id = ?")
       ->execute([$name, $email, $timezone, $hash, $user['id']]);
-    if (!$forcedReset) {
-      $response['recovery_key'] = rotateRecoveryKey($user['id']);
-    }
+    $response['recovery_key'] = rotateRecoveryKey($user['id']);
     $db->prepare("DELETE FROM api_tokens WHERE user_id = ?")->execute([$user['id']]);
     if ($isSessionUser) {
       $versionStmt = $db->prepare("SELECT session_version FROM users WHERE id = ?");
@@ -4154,6 +4215,7 @@ if (isset($_GET['file'])) {
   }
 
   $projectId = $attachment['project_id'];
+  enforcePasswordResetGate();
   if (!isAuthenticated() && !isGuest($projectId)) {
     http_response_code(401);
     exit;
@@ -7651,6 +7713,10 @@ if (isset($_GET['file'])) {
             } else if (status.authenticated) {
               this.user = status.user;
               this.timezone = status.user.timezone || '';
+              if (status.password_reset) {
+                this._showForcedPasswordResetModal();
+                return;
+              }
               this.handleRoute();
               // Auto-check for updates (fire-and-forget, admin only)
               if (this.user.role === 'admin') {
@@ -7916,9 +7982,13 @@ if (isset($_GET['file'])) {
               this.timezone = status.user.timezone || '';
               this.appVersion = status.version || this.appVersion;
               this.updateAvailable = status.update_available || false;
-              this.handleRoute();
+              if (!res.password_reset) {
+                this.handleRoute();
+              }
               if (res.recovery_key) {
                 this._showRecoveryKeyModal(res.recovery_key, res.password_reset);
+              } else if (res.password_reset) {
+                this._showForcedPasswordResetModal();
               }
             });
           }).fail((xhr) => {
@@ -7969,6 +8039,20 @@ if (isset($_GET['file'])) {
           $('#rk-dismiss-btn').prop('disabled', !valid);
         },
 
+        _showForcedPasswordResetModal() {
+          this.openModal('Set a New Password', `
+            <div class="text-center">
+                <p class="text-base mb-4">You must set a new password before continuing.</p>
+                <div class="form-group mt-4 text-left">
+                    <label><strong>Set a new password</strong></label>
+                    <input type="password" id="rk-new-password" placeholder="Min. 6 characters" autocomplete="new-password">
+                </div>
+            </div>
+        `, `<button class="btn btn-ghost" onclick="App.logout()">Log out</button>
+            <button class="btn btn-primary" id="rk-dismiss-btn" onclick="App._submitRkPassword()">Done</button>`);
+          setTimeout(() => $('#rk-new-password').focus(), 50);
+        },
+
         _submitRkPassword() {
           const pw = $('#rk-new-password').val();
           if (!pw || pw.length < 6) {
@@ -7980,6 +8064,7 @@ if (isset($_GET['file'])) {
             email: this.user.email,
             password: pw
           }, 'POST').done((res) => {
+            this.handleRoute();
             if (res.recovery_key) {
               this._showRecoveryKeyModal(res.recovery_key);
             } else {
