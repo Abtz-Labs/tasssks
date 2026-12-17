@@ -41,10 +41,26 @@ The entire application (backend logic, frontend markup, CSS, and JavaScript) liv
 ## Installation
 
 1. Copy `index.php` to your web root (or any directory served by PHP).
-2. Make sure the directory is writable (for the SQLite database and uploads).
-3. Open it in a browser. The setup screen will ask you to create the first admin account.
+2. **Copy `.htaccess` next to it too — this step is required on Apache**, not
+   optional. By default the SQLite database (`tasssks.sqlite`) and `uploads/`
+   are created in that same directory, and `.htaccess` is what stops Apache
+   from serving them as plain downloads (it needs `mod_rewrite` and
+   `AllowOverride All`). On Nginx, `.htaccess` does nothing: add the deny
+   locations from [Deployment](#deployment) instead before going live.
+3. Make sure the directory is writable (for the SQLite database and uploads).
+   Better: point `TASSSKS_DB_FILE` and `TASSSKS_UPLOAD_DIR` at directories
+   **outside the web root** before first run (see [Deployment](#deployment)).
+   The database contains plaintext secrets — the SMTP password, the cron
+   token, and webhook bot tokens — so a web-readable database file is a
+   credential leak, not just a data leak.
+4. Open it in a browser. The setup screen will ask you to create the first admin account.
 
-That's it.
+That's it. As defense in depth, the app also writes a deny-all `.htaccess`
+and an empty `index.html` into the upload directory (and into the database
+directory when it is separate from the app directory) and keeps the database
+file and its WAL/SHM sidecars at `0600` permissions. That does not replace
+step 2 or moving the data outside the web root: Nginx ignores `.htaccess`,
+and so does Apache when `AllowOverride` is off.
 
 For development (requires [just](https://github.com/casey/just)):
 
@@ -308,26 +324,55 @@ For production, use Apache or Nginx with PHP-FPM. The key security consideration
   ```
 
 - **Deny direct file access.** The application blocks requests to SQLite files,
-  WAL/SHM/journal sidecars, `.env`, `.git`, `tests.php`, and the upload
-  directory internally, but your web server should also enforce this as a
-  second layer.
+  WAL/SHM/journal sidecars, `.env` and variants such as `.env.local`, `.git`,
+  `tests.php`, `.server.log`/`.server.pid`, backup/editor files (`*.bak`,
+  `*.orig`, `*.swp`, `*~`), and the upload directory internally — matched by
+  basename, so subdirectory installs are covered — but that only helps for
+  requests that reach `index.php`. Your web server should also enforce this
+  as a second layer, because it serves existing files directly. Remember the
+  database holds plaintext SMTP/cron/webhook secrets, so this layer is what
+  stands between the internet and those credentials when the database sits
+  in the web root.
 - **Do not deploy `tests.php` to production.** It is a development-only file.
 
 ### Apache
 
-A `.htaccess` file is included in the repository. It routes requests through
+A `.htaccess` file is included in the repository — copy it next to
+`index.php` (see Installation step 2; skipping it leaves the database and
+uploads downloadable on a default Apache setup). It routes requests through
 `index.php`, blocks access to database and sensitive files, denies direct
 `uploads/` requests and `tests.php`, and disables directory indexes. No extra
-setup needed if your Apache has `mod_rewrite` and `AllowOverride All`.
+setup needed if your Apache has `mod_rewrite` and `AllowOverride All`. If
+your host does not allow `.htaccess` overrides, move the database and uploads
+outside the web root instead — there is no safe in-web-root setup without
+server-level deny rules.
 
 ### Nginx
 
+Nginx ignores `.htaccess`, so these deny locations are required, not
+optional, whenever the database or uploads are inside the web root. If
+Tasssks is installed in a subdirectory (e.g. `/tasssks/`), prefix the
+`uploads/` location with that path; the other locations match by basename
+and already cover subdirectory installs.
+
 ```nginx
-location ~ \.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$ {
+location ~* \.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$ {
     deny all;
 }
 
-location ~ \.(env|bak)$ {
+location ~* (^|/)tasssks\.sqlite {
+    deny all;
+}
+
+location ~* (^|/)\.env($|[.\-_]) {
+    deny all;
+}
+
+location ~* \.(bak|orig|swp)$ {
+    deny all;
+}
+
+location ~* "~$" {
     deny all;
 }
 
@@ -335,7 +380,7 @@ location ~ /\.git {
     deny all;
 }
 
-location = /tests.php {
+location ~* /(tests\.php|\.server\.(log|pid))$ {
     deny all;
 }
 
