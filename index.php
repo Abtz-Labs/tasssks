@@ -142,6 +142,9 @@ function getDb(): PDO
     ]);
     $db->exec('PRAGMA journal_mode=WAL');
     $db->exec('PRAGMA foreign_keys=ON');
+    // Writers (e.g. atomic rate-limit reservations) queue briefly instead of
+    // failing with "database is locked" under parallel requests.
+    $db->exec('PRAGMA busy_timeout=5000');
     // Tighten a pre-existing DB (and sidecars) left at the 0644 default.
     foreach ([DB_FILE, DB_FILE . '-wal', DB_FILE . '-shm', DB_FILE . '-journal'] as $file) {
       if (file_exists($file) && (fileperms($file) & 0777) !== 0600) {
@@ -1542,50 +1545,92 @@ function apiAuthSetup(): void
 
 function getClientIp(): string
 {
-  return $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+  $remoteAddr = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+
+  // CF-Connecting-IP is only trustworthy when the operator asserts the
+  // origin is reachable exclusively through Cloudflare (see README).
+  // Default off: the header is ignored and REMOTE_ADDR is used, so a
+  // direct client cannot spoof its throttle bucket. '1' is an alias for
+  // 'cloudflare'; X-Forwarded-For is never trusted.
+  $trustProxy = strtolower(trim((string) getenv('TASSSKS_TRUST_PROXY')));
+  if ($trustProxy === 'cloudflare' || $trustProxy === '1') {
+    $cfIp = trim((string) ($_SERVER['HTTP_CF_CONNECTING_IP'] ?? ''));
+    if ($cfIp !== '' && filter_var($cfIp, FILTER_VALIDATE_IP)) {
+      return $cfIp;
+    }
+  }
+
+  return $remoteAddr;
 }
 
-function checkRateLimit(string $email = ''): void
+// Atomically reserve one login/OTP-verify attempt BEFORE the credential is
+// checked. The reservation row is inserted inside a BEGIN IMMEDIATE
+// transaction, so parallel bursts serialize on the count-and-insert and
+// cannot all slip past the cap while bcrypt runs. A failed attempt simply
+// leaves its reservation row behind; a successful one clears its pair via
+// clearAttempts(). Rejected (429) attempts are not recorded, so hammering
+// while limited cannot extend the window or fill another bucket.
+//
+// Limits per 15 minutes:
+//   15 per (IP, email) pair — the primary bucket (unchanged from before)
+//   50 per email across all IPs — a single-IP attacker can contribute at
+//      most 15 of these, so they cannot fully lock the victim out from
+//      another IP; fully locking an account takes 50 failures spread
+//      over at least 4 IPs
+//   50 per IP across all emails — blunts password spraying from one IP
+//      without the old shared-NAT failure mode of 15 total per IP
+function reserveRateLimitAttempt(string $email = ''): void
 {
   $ip = getClientIp();
   $email = strtolower(trim($email));
   $db = getDb();
-  $window = 15; // minutes
-  $maxAttempts = 15;
+  $window = '-15 minutes';
 
-  $db->prepare("DELETE FROM login_attempts WHERE attempted_at < datetime('now', ?)")->execute(["-$window minutes"]);
+  $limited = false;
+  $db->exec('BEGIN IMMEDIATE');
+  try {
+    $db->prepare("DELETE FROM login_attempts WHERE attempted_at <= datetime('now', ?)")->execute([$window]);
 
-  if ($email !== '') {
-    $stmt = $db->prepare("SELECT COUNT(*) as cnt FROM login_attempts WHERE attempted_at > datetime('now', ?) AND (ip = ? OR email = ?)");
-    $stmt->execute(["-$window minutes", $ip, $email]);
-  } else {
-    $stmt = $db->prepare("SELECT COUNT(*) as cnt FROM login_attempts WHERE ip = ? AND attempted_at > datetime('now', ?)");
-    $stmt->execute([$ip, "-$window minutes"]);
+    $stmt = $db->prepare("
+      SELECT
+        COALESCE(SUM(ip = ? AND email = ?), 0) AS pair_count,
+        COALESCE(SUM(email = ?), 0) AS email_count,
+        COALESCE(SUM(ip = ?), 0) AS ip_count
+      FROM login_attempts
+      WHERE attempted_at > datetime('now', ?)
+    ");
+    $stmt->execute([$ip, $email, $email, $ip, $window]);
+    $counts = $stmt->fetch();
+
+    $limited = (int) $counts['pair_count'] >= 15
+      || ($email !== '' && (int) $counts['email_count'] >= 50)
+      || (int) $counts['ip_count'] >= 50;
+
+    if (!$limited) {
+      $db->prepare("INSERT INTO login_attempts (ip, email) VALUES (?, ?)")
+        ->execute([$ip, $email]);
+    }
+    $db->exec($limited ? 'ROLLBACK' : 'COMMIT');
+  } catch (Throwable $e) {
+    try {
+      $db->exec('ROLLBACK');
+    } catch (Throwable) {
+      // Transaction already finished; surface the original error.
+    }
+    throw $e;
   }
-  $count = (int) $stmt->fetch()['cnt'];
 
-  if ($count >= $maxAttempts) {
+  if ($limited) {
     jsonResponse(['error' => 'Too many attempts. Try again later.'], 429);
   }
 }
 
-function recordFailedAttempt(string $email = ''): void
-{
-  $db = getDb();
-  $db->prepare("INSERT INTO login_attempts (ip, email) VALUES (?, ?)")
-    ->execute([getClientIp(), strtolower(trim($email))]);
-}
-
 function clearAttempts(string $email = ''): void
 {
-  $db = getDb();
-  $email = strtolower(trim($email));
-  if ($email !== '') {
-    $db->prepare("DELETE FROM login_attempts WHERE email = ? OR (ip = ? AND (email IS NULL OR email = ''))")
-      ->execute([$email, getClientIp()]);
-  } else {
-    $db->prepare("DELETE FROM login_attempts WHERE ip = ?")->execute([getClientIp()]);
-  }
+  // Only the successful (IP, email) pair is cleared: failures recorded
+  // from other IPs (or against other accounts from this IP) stay counted.
+  getDb()->prepare("DELETE FROM login_attempts WHERE ip = ? AND email = ?")
+    ->execute([getClientIp(), strtolower(trim($email))]);
 }
 
 function apiAuthLogin(): void
@@ -1604,7 +1649,7 @@ function apiAuthLogin(): void
   }
 
   unset($_SESSION['password_reset_required'], $_SESSION['password_reset_user_id']);
-  checkRateLimit($email);
+  reserveRateLimitAttempt($email);
 
   $db = getDb();
   $stmt = $db->prepare("SELECT id, password_hash, recovery_key_hash, session_version, password_reset_required FROM users WHERE email = ?");
@@ -1612,7 +1657,6 @@ function apiAuthLogin(): void
   $user = $stmt->fetch();
 
   if (!$user) {
-    recordFailedAttempt($email);
     jsonResponse(['error' => 'Invalid email or password'], 403);
   }
 
@@ -1623,7 +1667,6 @@ function apiAuthLogin(): void
   if ($recoveryKey) {
     $inputHash = hash('sha256', str_replace('-', '', strtolower(trim($recoveryKey))));
     if (!$user['recovery_key_hash'] || !hash_equals($user['recovery_key_hash'], $inputHash)) {
-      recordFailedAttempt($email);
       jsonResponse(['error' => 'Invalid recovery key'], 403);
     }
     $response['recovery_key'] = rotateRecoveryKey($user['id']);
@@ -1639,7 +1682,6 @@ function apiAuthLogin(): void
         $sessionVersion = invalidateUserSessions((int) $user['id']);
         $db->prepare("DELETE FROM api_tokens WHERE user_id = ?")->execute([$user['id']]);
       } else {
-        recordFailedAttempt($email);
         jsonResponse(['error' => 'Invalid email or password'], 403);
       }
     } elseif (!$user['recovery_key_hash'] || (int) ($user['password_reset_required'] ?? 0) === 1) {
@@ -3077,27 +3119,52 @@ function apiGuestOtpRequest(): void
   }
 
   $db = getDb();
-  $db->prepare("DELETE FROM guest_otp_codes WHERE created_at < datetime('now', '-1 day')")->execute();
-
-  $stmt = $db->prepare("SELECT COUNT(*) FROM guest_otp_codes WHERE lower(email) = ? AND created_at > datetime('now', '-15 minutes')");
-  $stmt->execute([$email]);
-  if ((int) $stmt->fetchColumn() >= 5) {
-    jsonResponse(['error' => 'Too many requests. Try again later.'], 429);
-  }
-
   $ip = getClientIp();
-  $stmt = $db->prepare("SELECT COUNT(*) FROM guest_otp_codes WHERE ip = ? AND created_at > datetime('now', '-15 minutes')");
-  $stmt->execute([$ip]);
-  if ((int) $stmt->fetchColumn() >= 50) {
-    jsonResponse(['error' => 'Too many requests. Try again later.'], 429);
-  }
 
   // Store a code for every request, so the rate limit never reveals whether
-  // an email belongs to a guest.
+  // an email belongs to a guest. Hash before taking the write lock so the
+  // count-and-insert transaction below stays short.
   $code = str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
-  $db->prepare("UPDATE guest_otp_codes SET used = 1 WHERE lower(email) = ?")->execute([$email]);
-  $db->prepare("INSERT INTO guest_otp_codes (email, code_hash, expires_at, ip) VALUES (?, ?, datetime('now', '+10 minutes'), ?)")
-    ->execute([$email, password_hash($code, PASSWORD_DEFAULT), $ip]);
+  $codeHash = password_hash($code, PASSWORD_DEFAULT);
+
+  // Atomic cap check + insert (5 requests/email, 50/IP per 15 minutes):
+  // parallel bursts serialize here instead of all passing the count check
+  // while bcrypt runs.
+  $limited = false;
+  $db->exec('BEGIN IMMEDIATE');
+  try {
+    $db->prepare("DELETE FROM guest_otp_codes WHERE created_at < datetime('now', '-1 day')")->execute();
+
+    $stmt = $db->prepare("
+      SELECT
+        COALESCE(SUM(lower(email) = ?), 0) AS email_count,
+        COALESCE(SUM(ip = ?), 0) AS ip_count
+      FROM guest_otp_codes
+      WHERE created_at > datetime('now', '-15 minutes')
+    ");
+    $stmt->execute([$email, $ip]);
+    $counts = $stmt->fetch();
+
+    $limited = (int) $counts['email_count'] >= 5 || (int) $counts['ip_count'] >= 50;
+
+    if (!$limited) {
+      $db->prepare("UPDATE guest_otp_codes SET used = 1 WHERE lower(email) = ?")->execute([$email]);
+      $db->prepare("INSERT INTO guest_otp_codes (email, code_hash, expires_at, ip) VALUES (?, ?, datetime('now', '+10 minutes'), ?)")
+        ->execute([$email, $codeHash, $ip]);
+    }
+    $db->exec($limited ? 'ROLLBACK' : 'COMMIT');
+  } catch (Throwable $e) {
+    try {
+      $db->exec('ROLLBACK');
+    } catch (Throwable) {
+      // Transaction already finished; surface the original error.
+    }
+    throw $e;
+  }
+
+  if ($limited) {
+    jsonResponse(['error' => 'Too many requests. Try again later.'], 429);
+  }
 
   $stmt = $db->prepare("
         SELECT p.name
@@ -3144,11 +3211,10 @@ function apiGuestOtpVerify(): void
     jsonResponse(['error' => 'Invalid or expired code'], 400);
   }
 
-  checkRateLimit($email);
+  reserveRateLimitAttempt($email);
 
   $projects = getGuestProjects($email);
   if (!$projects) {
-    recordFailedAttempt($email);
     jsonResponse(['error' => 'Invalid or expired code'], 403);
   }
 
@@ -3157,13 +3223,22 @@ function apiGuestOtpVerify(): void
   $stmt->execute([$email]);
   $row = $stmt->fetch();
 
-  if (!$row || !password_verify($code, $row['code_hash'])) {
-    if ($row) {
-      $attempts = (int) $row['attempts'] + 1;
-      $db->prepare("UPDATE guest_otp_codes SET attempts = ?, used = ? WHERE id = ?")
-        ->execute([$attempts, $attempts >= 5 ? 1 : 0, $row['id']]);
-    }
-    recordFailedAttempt($email);
+  if (!$row) {
+    jsonResponse(['error' => 'Invalid or expired code'], 403);
+  }
+
+  // Reserve one of the code's 5 attempts atomically BEFORE verifying, so a
+  // parallel burst cannot get more than 5 guesses at the code while bcrypt
+  // runs. If a concurrent request exhausted/invalidated the code first,
+  // this update matches nothing and the attempt is rejected unverified.
+  $stmt = $db->prepare("
+    UPDATE guest_otp_codes
+    SET attempts = attempts + 1,
+        used = CASE WHEN attempts + 1 >= 5 THEN 1 ELSE used END
+    WHERE id = ? AND used = 0 AND attempts < 5 AND expires_at > datetime('now')
+  ");
+  $stmt->execute([$row['id']]);
+  if ($stmt->rowCount() === 0 || !password_verify($code, $row['code_hash'])) {
     jsonResponse(['error' => 'Invalid or expired code'], 403);
   }
 

@@ -2140,11 +2140,12 @@ curl_close($ch);
 assert_eq(429, $httpCode, 'X-Forwarded-For does not bypass rate limit');
 @unlink($rateCookie);
 
-// Per-email limiting also blocks attempts spread across many IPs.
+// The higher per-email global cap (50/15min) still blocks attempts spread
+// across many IPs, even though each (IP, email) pair is far below its cap.
 $testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $testDb->exec("DELETE FROM login_attempts");
 $stmt = $testDb->prepare("INSERT INTO login_attempts (ip, email) VALUES (?, ?)");
-for ($i = 0; $i < 15; $i++) $stmt->execute(["10.0.0.$i", 'crossip@test.com']);
+for ($i = 0; $i < 50; $i++) $stmt->execute(["10.0.0.$i", 'crossip@test.com']);
 $testDb = null;
 $r = req('auth_login', ['email' => 'crossip@test.com', 'password' => 'wrong'], 'POST');
 assert_eq(429, $r['status'], 'per-email rate limit applies across IPs');
@@ -2153,7 +2154,7 @@ assert_eq(429, $r['status'], 'per-email rate limit applies across IPs');
 $testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $testDb->exec("DELETE FROM login_attempts");
 $stmt = $testDb->prepare("INSERT INTO login_attempts (ip, email) VALUES (?, ?)");
-for ($i = 0; $i < 15; $i++) $stmt->execute(["10.9.0.$i", 'victim@test.com']);
+for ($i = 0; $i < 50; $i++) $stmt->execute(["10.9.0.$i", 'victim@test.com']);
 $testDb = null;
 $r = req('auth_login', ['email' => 'admin@test.com', 'password' => 'recovered99'], 'POST');
 assert_eq(200, $r['status'], 'admin login succeeds during rate limit isolation test');
@@ -2162,6 +2163,136 @@ $r = req('auth_login', ['email' => 'victim@test.com', 'password' => 'wrong'], 'P
 assert_eq(429, $r['status'], 'successful login does not clear another account failures');
 $testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $testDb->exec("DELETE FROM login_attempts");
+$testDb = null;
+
+// CF-Connecting-IP is ignored unless TASSSKS_TRUST_PROXY is enabled, and one
+// IP exhausting its (IP, email) pair bucket must not lock the victim out
+// from another IP.
+$loginWithHeaders = function (string $base, string $email, array $headers): int {
+  $ch = curl_init();
+  curl_setopt_array($ch, [
+    CURLOPT_URL => "$base/?action=auth_login",
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_POST => true,
+    CURLOPT_POSTFIELDS => json_encode(['email' => $email, 'password' => 'wrong']),
+    CURLOPT_HTTPHEADER => array_merge(['Content-Type: application/json'], $headers),
+  ]);
+  curl_exec($ch);
+  $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+  curl_close($ch);
+  return $code;
+};
+$seedAttempts = function (string $ip, string $email, int $count) use ($TEST_DB): void {
+  $db = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+  $stmt = $db->prepare("INSERT INTO login_attempts (ip, email) VALUES (?, ?)");
+  for ($i = 0; $i < $count; $i++) $stmt->execute([$ip, $email]);
+};
+
+$seedAttempts('203.0.113.9', 'victim2@test.com', 15);
+assert_eq(403, $loginWithHeaders($BASE, 'victim2@test.com', ['CF-Connecting-IP: 203.0.113.9']), 'CF-Connecting-IP ignored when trust proxy is off');
+
+$trustPort = 0;
+for ($p = $TEST_PORT + 3; $p < $TEST_PORT + 20; $p++) {
+  $probe = @fsockopen('localhost', $p);
+  if (!$probe) {
+    $trustPort = $p;
+    break;
+  }
+  fclose($probe);
+}
+$trustProc = proc_open(
+  sprintf(
+    'TASSSKS_DB_FILE=%s TASSSKS_UPLOAD_DIR=%s TASSSKS_TRUST_PROXY=cloudflare PHP_CLI_SERVER_WORKERS=8 php -S localhost:%d -t %s %s/index.php',
+    escapeshellarg($TEST_DB),
+    escapeshellarg($TEST_UPLOAD_DIR),
+    $trustPort,
+    escapeshellarg(__DIR__),
+    escapeshellarg(__DIR__)
+  ),
+  [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']],
+  $trustPipes
+);
+$trustReady = false;
+for ($i = 0; $i < 50; $i++) {
+  $sock = @fsockopen('localhost', $trustPort, $errno, $errstr, 0.1);
+  if ($sock) {
+    fclose($sock);
+    $trustReady = true;
+    break;
+  }
+  usleep(100_000);
+}
+assert_true($trustReady, 'trust-proxy test server started');
+$trustBase = "http://localhost:$trustPort";
+
+assert_eq(429, $loginWithHeaders($trustBase, 'victim2@test.com', ['CF-Connecting-IP: 203.0.113.9']), 'CF-Connecting-IP honored when trust proxy is on');
+assert_eq(403, $loginWithHeaders($trustBase, 'victim2@test.com', ['CF-Connecting-IP: 198.51.100.7']), 'pair lockout from one IP does not lock victim from another IP');
+assert_eq(403, $loginWithHeaders($trustBase, 'victim2@test.com', ['CF-Connecting-IP: not-an-ip']), 'invalid CF-Connecting-IP falls back to REMOTE_ADDR');
+
+// Parallel burst: attempts are reserved atomically before password
+// verification, so 20 concurrent guesses against a pair with 10 recorded
+// attempts yield exactly 5 verified failures and 15 rejections, and the
+// recorded count stops at the 15 cap.
+$testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$testDb->exec("DELETE FROM login_attempts");
+$testDb = null;
+$seedAttempts('203.0.113.50', 'admin@test.com', 10);
+$mh = curl_multi_init();
+$handles = [];
+for ($i = 0; $i < 20; $i++) {
+  $ch = curl_init();
+  curl_setopt_array($ch, [
+    CURLOPT_URL => "$trustBase/?action=auth_login",
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_POST => true,
+    CURLOPT_POSTFIELDS => json_encode(['email' => 'admin@test.com', 'password' => 'wrong']),
+    CURLOPT_HTTPHEADER => ['Content-Type: application/json', 'CF-Connecting-IP: 203.0.113.50'],
+  ]);
+  curl_multi_add_handle($mh, $ch);
+  $handles[] = $ch;
+}
+do {
+  $status = curl_multi_exec($mh, $running);
+  if ($running) curl_multi_select($mh);
+} while ($running && $status === CURLM_OK);
+$burstCodes = [];
+foreach ($handles as $ch) {
+  $burstCodes[] = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+  curl_multi_remove_handle($mh, $ch);
+  curl_close($ch);
+}
+curl_multi_close($mh);
+assert_eq(5, count(array_filter($burstCodes, fn($c) => $c === 403)), 'parallel burst: only cap-remaining attempts reach verification');
+assert_eq(15, count(array_filter($burstCodes, fn($c) => $c === 429)), 'parallel burst: excess attempts are rejected');
+$testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$stmt = $testDb->prepare("SELECT COUNT(*) FROM login_attempts WHERE ip = ? AND email = ?");
+$stmt->execute(['203.0.113.50', 'admin@test.com']);
+assert_eq(15, (int) $stmt->fetchColumn(), 'parallel burst: recorded attempts stop at the pair cap');
+$testDb->exec("DELETE FROM login_attempts");
+$testDb = null;
+
+stopServerProcess($trustProc, $trustPort);
+
+// OTP code attempts are reserved before verification: the 5th guess
+// exhausts the code, after which even the correct code is rejected.
+$testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$testDb->exec("DELETE FROM login_attempts");
+$testDb->prepare("DELETE FROM guest_otp_codes WHERE lower(email) = ?")->execute(['guest@test.com']);
+$testDb->prepare("INSERT INTO guest_otp_codes (email, code_hash, expires_at, attempts, used, ip) VALUES (?, ?, datetime('now', '+10 minutes'), 4, 0, '127.0.0.1')")
+  ->execute(['guest@test.com', password_hash('123456', PASSWORD_DEFAULT)]);
+$testDb = null;
+$r = req('guest_otp_verify', ['email' => 'guest@test.com', 'code' => '000000'], 'POST');
+assert_eq(403, $r['status'], 'fifth wrong OTP guess is rejected');
+$testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$row = $testDb->query("SELECT attempts, used FROM guest_otp_codes WHERE lower(email) = 'guest@test.com'")->fetch(PDO::FETCH_ASSOC);
+assert_eq(5, (int) $row['attempts'], 'OTP attempt count reaches the 5 cap');
+assert_eq(1, (int) $row['used'], 'OTP code is invalidated at the 5-attempt cap');
+$testDb = null;
+$r = req('guest_otp_verify', ['email' => 'guest@test.com', 'code' => '123456'], 'POST');
+assert_eq(403, $r['status'], 'exhausted OTP code rejects even the correct code');
+$testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$testDb->exec("DELETE FROM login_attempts");
+$testDb->prepare("DELETE FROM guest_otp_codes WHERE lower(email) = ?")->execute(['guest@test.com']);
 $testDb = null;
 
 // ─── SECURITY: CSRF ─────────────────────────────────────
