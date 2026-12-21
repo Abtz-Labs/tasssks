@@ -2650,9 +2650,12 @@ assert_eq('0.5.0', $r['body']['version'], 'version matches expected value');
 assert_true(array_key_exists('update_available', $r['body']), 'auth_status returns update_available field');
 assert_eq(false, $r['body']['update_available'], 'update_available is false initially');
 
-// check_update requires admin (unauthenticated returns 403)
+// check_update requires admin (unauthenticated returns 403). It is
+// POST-only, so fetch a CSRF token for the anonymous session first to
+// reach the admin check instead of the CSRF check.
 $noAuthCookie = tempnam(sys_get_temp_dir(), 'kanban_noauth_');
-$r = req('check_update', [], 'GET', '', $noAuthCookie);
+$r = req('auth_status', [], 'GET', '', $noAuthCookie);
+$r = req('check_update', [], 'POST', $r['body']['csrf_token'] ?? '', $noAuthCookie);
 assert_eq(403, $r['status'], 'check_update requires admin');
 @unlink($noAuthCookie);
 
@@ -2724,7 +2727,7 @@ $ins = $updateDb->prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CO
 $ins->execute(['last_update_check_at', date('c')]);
 $ins->execute(['latest_version', '0.5.0']);
 $ins->execute(['update_available', '0']);
-$r = req('check_update', [], 'GET', '', $cookieFile);
+$r = req('check_update', [], 'POST', $adminCsrf, $cookieFile);
 assert_eq(200, $r['status'], 'check_update returns 200 from cache');
 assert_eq(false, $r['body']['update_available'], 'check_update reports no update from seeded cache');
 

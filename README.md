@@ -227,7 +227,7 @@ On first login, each user receives a one-time recovery key (32 hex characters). 
 - SMTP configuration and test
 - Cron token generation (for authenticating cron requests)
 - Global tag management
-- **Updates** — check for new versions and apply them with one click. The app automatically checks GitHub once a day. A backup (`index.php.bak`) is created before every update.
+- **Updates** — check for new versions and apply them with one click. The app automatically checks GitHub once a day. A backup (`index.php.bak`, mode `0600`) is created before every update, next to the database file (outside the web root when the database is).
 
 ### Keyboard Shortcuts
 
