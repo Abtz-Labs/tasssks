@@ -5,6 +5,12 @@
  * Run: php tests.php
  * Spins up its own test server using test.sqlite (never touches tasssks.sqlite).
  */
+// CLI only: never run (or expose) the suite over HTTP, e.g. when a server
+// serves the docroot without index.php as router.
+if (php_sapi_name() !== 'cli') {
+  http_response_code(404);
+  exit;
+}
 error_reporting(E_ALL & ~E_DEPRECATED);
 
 $TEST_PORT = 8089;
@@ -33,7 +39,9 @@ $serverCmd = sprintf(
   escapeshellarg(__DIR__),
   escapeshellarg(__DIR__)
 );
-$serverProc = proc_open($serverCmd, [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']], $pipes);
+// Discard server output: an unread stderr pipe fills up and blocks the
+// built-in server once the suite makes enough requests.
+$serverProc = proc_open($serverCmd, [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']], $pipes);
 if (!$serverProc) {
   echo "Failed to start test server.\n";
   exit(1);
@@ -374,7 +382,7 @@ $raceProc = proc_open(
     escapeshellarg(__DIR__),
     escapeshellarg(__DIR__)
   ),
-  [['pipe', 'r'], ['pipe', 'w'], ['pipe', 'w']],
+  [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']],
   $racePipes
 );
 $raceReady = false;
@@ -1785,6 +1793,10 @@ $sensitiveFiles = [
   'index.php.bak',
   'tests.php',
   'setup-token.txt',
+  '.server.log',
+  '.server.pid',
+  'app.log',
+  'app.pid',
 ];
 foreach ($sensitiveFiles as $f) {
   $ch = curl_init();
@@ -1798,6 +1810,65 @@ foreach ($sensitiveFiles as $f) {
   curl_close($ch);
   assert_eq(403, $code, "access to $f blocked");
 }
+
+// A real .server.log in the docroot (Justfile background mode; may contain
+// dev OTPs) must not be served even though the file exists.
+$serverLog = __DIR__ . '/.server.log';
+$serverLogCreated = false;
+if (!file_exists($serverLog)) {
+  file_put_contents($serverLog, "Guest OTP for leak@test.com: 123456\n");
+  $serverLogCreated = true;
+}
+$ch = curl_init();
+curl_setopt_array($ch, [CURLOPT_URL => "$BASE/.server.log", CURLOPT_RETURNTRANSFER => true]);
+$serverLogBody = curl_exec($ch);
+$serverLogCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+curl_close($ch);
+if ($serverLogCreated) @unlink($serverLog);
+assert_eq(403, $serverLogCode, 'existing .server.log blocked');
+assert_true(!str_contains((string) $serverLogBody, '123456'), '.server.log contents not leaked');
+
+$htaccess = (string) @file_get_contents(__DIR__ . '/.htaccess');
+assert_true(
+  str_contains($htaccess, 'log|pid') && str_contains($htaccess, '\\.server'),
+  '.htaccess denies log/pid and .server.* files'
+);
+
+// tests.php itself must refuse to run over HTTP even when served directly
+// (no index.php router in front of it).
+$directPort = 0;
+for ($p = $TEST_PORT + 30; $p < $TEST_PORT + 45; $p++) {
+  $probe = @fsockopen('localhost', $p);
+  if (!$probe) {
+    $directPort = $p;
+    break;
+  }
+  fclose($probe);
+}
+$directProc = proc_open(
+  sprintf('php -S localhost:%d -t %s', $directPort, escapeshellarg(__DIR__)),
+  [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']],
+  $directPipes
+);
+$directReady = false;
+for ($i = 0; $i < 50; $i++) {
+  $sock = @fsockopen('localhost', $directPort, $errno, $errstr, 0.1);
+  if ($sock) {
+    fclose($sock);
+    $directReady = true;
+    break;
+  }
+  usleep(100_000);
+}
+$ch = curl_init();
+curl_setopt_array($ch, [CURLOPT_URL => "http://localhost:$directPort/tests.php", CURLOPT_RETURNTRANSFER => true]);
+$directBody = $directReady ? curl_exec($ch) : '';
+$directCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+curl_close($ch);
+proc_terminate($directProc);
+proc_close($directProc);
+assert_eq(404, $directCode, 'tests.php blocked over HTTP without router');
+assert_true(!str_contains((string) $directBody, 'Tasssks Test Suite'), 'tests.php does not run over HTTP');
 
 // ─── RECOVERY KEY ───────────────────────────────────────────
 section('Recovery Key');
@@ -4029,6 +4100,46 @@ assert_eq(200, $r['status'], 'printed dev OTP code signs the guest in');
 
 $r = req('list_cards', ['project_id' => $adminProjectId], 'GET', '', $devCookie);
 assert_eq(200, $r['status'], 'dev OTP guest session can read the board');
+
+// TASSSKS_DEV_OTP_LOG=1 is ignored for non-localhost hosts (SMTP still off,
+// so guest login must report disabled despite the env var).
+foreach (['example.com', 'localhost.evil.example'] as $spoofedHost) {
+  $ch = curl_init();
+  curl_setopt_array($ch, [
+    CURLOPT_URL => "$BASE/?action=auth_status",
+    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_HTTPHEADER => ["Host: $spoofedHost"],
+  ]);
+  $hostBody = json_decode((string) curl_exec($ch), true) ?? [];
+  curl_close($ch);
+  assert_eq(false, $hostBody['guest_login_enabled'] ?? null, "dev OTP log ignored for Host: $spoofedHost");
+}
+
+// With SMTP delivery succeeding, the code must not also be written to the log.
+$BASE = $savedBase;
+$r = req('update_smtp_settings', [
+  'smtp_host' => '127.0.0.1',
+  'smtp_port' => $smtpPort,
+  'smtp_user' => '',
+  'smtp_from_email' => 'noreply@test.local',
+  'smtp_from_name' => 'Tasssks',
+  'smtp_encryption' => 'none',
+], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 're-enable fake SMTP for dev OTP no-log test');
+$BASE = "http://localhost:$devPort";
+
+usleep(300_000);
+stream_get_contents($devPipes[2]); // drain earlier dev-server output
+$beforeSmtp = count(smtpMessageFiles());
+$r = req('guest_otp_request', ['email' => 'dev-otp@test.com'], 'POST', '', $devCookie);
+assert_eq(200, $r['status'], 'dev OTP request succeeds with SMTP configured');
+assert_true(waitForOtpCode('dev-otp@test.com', $beforeSmtp) !== '', 'OTP delivered via SMTP');
+usleep(300_000);
+$devOutputAfterSmtp = (string) stream_get_contents($devPipes[2]);
+assert_true(
+  !str_contains($devOutputAfterSmtp, 'Guest OTP for dev-otp@test.com'),
+  'OTP not logged when SMTP delivery succeeded'
+);
 
 $BASE = $savedBase;
 proc_terminate($devProc);
