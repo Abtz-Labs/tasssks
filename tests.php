@@ -1100,6 +1100,66 @@ assert_true(str_contains($src, 'if (window.location.hash)'), 'guest session hono
 assert_true(!str_contains($src, 'Copy Link'), 'guest copy-link button removed');
 assert_true(!str_contains($src, '?guest='), 'guest token URLs removed');
 
+// Guest comment ownership is by guest ID, not display name: a guest named
+// exactly like the admin must not modify the admin's comments.
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Admin', 'can_comment' => 1, 'email' => 'impersonator@test.com'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'create same-name guest');
+$sameNameGuestId = (int) $r['body']['id'];
+$sameNameCookie = tempnam(sys_get_temp_dir(), 'kanban_samename_');
+$sameNameLogin = guestLogin('impersonator@test.com', $sameNameCookie);
+assert_eq(200, $sameNameLogin['status'], 'same-name guest OTP login succeeds');
+$sameNameCsrf = $sameNameLogin['csrf'];
+assert_eq($sameNameGuestId, (int) ($sameNameLogin['body']['projects'][0]['guest_id'] ?? 0), 'guest project exposes guest_id for UI ownership');
+
+$r = req('create_comment', ['card_id' => $commentCardId, 'content' => 'Admin only comment'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'admin comment for guest impersonation check');
+$adminOnlyCommentId = $r['body']['id'];
+
+$r = req('update_comment', ['id' => $adminOnlyCommentId, 'content' => 'Hacked by guest'], 'POST', $sameNameCsrf, $sameNameCookie);
+assert_eq(403, $r['status'], 'guest named like admin cannot edit admin comment');
+$r = req('delete_comment', ['id' => $adminOnlyCommentId], 'POST', $sameNameCsrf, $sameNameCookie);
+assert_eq(403, $r['status'], 'guest named like admin cannot delete admin comment');
+
+$r = req('create_comment', ['card_id' => $commentCardId, 'content' => 'Guest own comment'], 'POST', $sameNameCsrf, $sameNameCookie);
+assert_eq(200, $r['status'], 'guest can create own comment');
+$guestOwnCommentId = $r['body']['id'];
+$r = req('list_comments', ['card_id' => $commentCardId], 'GET', '', $sameNameCookie);
+$guestOwn = array_values(array_filter($r['body'], fn($c) => $c['id'] == $guestOwnCommentId))[0] ?? null;
+assert_eq($sameNameGuestId, (int) ($guestOwn['guest_id'] ?? 0), 'guest comment stores guest_id');
+assert_true(empty($guestOwn['user_id']), 'guest comment has no user_id');
+
+$r = req('update_comment', ['id' => $guestOwnCommentId, 'content' => 'Guest edited own comment'], 'POST', $sameNameCsrf, $sameNameCookie);
+assert_eq(200, $r['status'], 'guest can edit own comment');
+
+// Legacy guest comments (guest_id NULL) are not guest-editable, even with a
+// matching display name; admin moderation still works.
+$legacyCommentDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$legacyCommentDb->prepare("INSERT INTO comments (card_id, user_id, guest_id, author_name, content) VALUES (?, NULL, NULL, 'Admin', 'Legacy guest comment')")
+  ->execute([$commentCardId]);
+$legacyCommentId = (int) $legacyCommentDb->lastInsertId();
+$r = req('update_comment', ['id' => $legacyCommentId, 'content' => 'Hacked legacy'], 'POST', $sameNameCsrf, $sameNameCookie);
+assert_eq(403, $r['status'], 'guest cannot edit legacy comment without guest_id');
+$r = req('delete_comment', ['id' => $legacyCommentId], 'POST', $sameNameCsrf, $sameNameCookie);
+assert_eq(403, $r['status'], 'guest cannot delete legacy comment without guest_id');
+$r = req('delete_comment', ['id' => $legacyCommentId], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'admin can still moderate legacy comment');
+
+// Revoking can_comment also revokes update/delete of the guest's own comment.
+$r = req('update_guest', ['id' => $sameNameGuestId, 'can_comment' => 0], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'revoke guest can_comment');
+$r = req('update_comment', ['id' => $guestOwnCommentId, 'content' => 'Edited without permission'], 'POST', $sameNameCsrf, $sameNameCookie);
+assert_eq(403, $r['status'], 'guest without can_comment cannot update own comment');
+$r = req('delete_comment', ['id' => $guestOwnCommentId], 'POST', $sameNameCsrf, $sameNameCookie);
+assert_eq(403, $r['status'], 'guest without can_comment cannot delete own comment');
+
+$r = req('update_guest', ['id' => $sameNameGuestId, 'can_comment' => 1], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'restore guest can_comment');
+$r = req('delete_comment', ['id' => $guestOwnCommentId], 'POST', $sameNameCsrf, $sameNameCookie);
+assert_eq(200, $r['status'], 'guest can delete own comment');
+req('delete_comment', ['id' => $adminOnlyCommentId], 'POST', $adminCsrf);
+req('delete_guest', ['id' => $sameNameGuestId], 'POST', $adminCsrf);
+@unlink($sameNameCookie);
+
 // ─── WEBHOOKS ───────────────────────────────────────────
 section('Webhooks');
 
@@ -3507,7 +3567,8 @@ assert_true(str_contains($src, 'ALTER TABLE login_attempts ADD COLUMN email'), '
 assert_true(str_contains($src, 'ALTER TABLE users ADD COLUMN password_reset_required'), 'migration adds password_reset_required to users');
 assert_true(str_contains($src, 'ALTER TABLE time_entries ADD COLUMN finished_at'), 'migration adds finished_at to time_entries');
 assert_true(str_contains($src, 'ALTER TABLE users ADD COLUMN timezone'), 'migration adds timezone to users');
-assert_true(str_contains($src, 'user_version = 14'), 'migration version bumped to 14');
+assert_true(str_contains($src, 'ALTER TABLE comments ADD COLUMN guest_id'), 'migration adds guest_id to comments');
+assert_true(str_contains($src, 'user_version = 15'), 'migration version bumped to 15');
 assert_true(str_contains($src, 'CREATE TABLE IF NOT EXISTS guest_otp_codes'), 'guest OTP codes table migration exists');
 
 // Backend: reorder_projects endpoint
