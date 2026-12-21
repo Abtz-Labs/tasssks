@@ -16,3 +16,6 @@ package.json
 
 # Updater backup
 index.php.bak
+
+# One-time first-run setup token
+setup-token.txt

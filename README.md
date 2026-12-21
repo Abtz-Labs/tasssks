@@ -42,7 +42,7 @@ The entire application (backend logic, frontend markup, CSS, and JavaScript) liv
 
 1. Copy `index.php` to your web root (or any directory served by PHP).
 2. Make sure the directory is writable (for the SQLite database and uploads).
-3. Open it in a browser. The setup screen will ask you to create the first admin account.
+3. Open it in a browser. The setup screen will ask you to create the first admin account, plus a one-time setup token (see First Run below).
 
 That's it.
 
@@ -95,6 +95,8 @@ If you hit the OTP rate limit while testing, wait 15 minutes or clear the `guest
 ### First Run
 
 On first access, Tasssks shows a setup screen. Create your admin account (name, email, password). This account has full control over the application.
+
+The setup screen also asks for a **one-time setup token**. This proves you control the server, so whoever happens to reach a fresh instance first cannot claim the admin account. On first access Tasssks writes the token to `setup-token.txt` in the same directory as the database file (`tasssks.sqlite`, or the `TASSSKS_DB_FILE` location) with `0600` permissions; read it from the server and paste it into the form. The file is deleted once setup completes. Alternatively, set the `TASSSKS_SETUP_TOKEN` environment variable to a long random value of your own before first access, and enter that instead — no token file is created in that case. If the database directory is not writable and no environment token is set, setup fails closed with an error rather than running unprotected: fix the permissions or set `TASSSKS_SETUP_TOKEN`, then reload. Existing installations that already have users are unaffected.
 
 ### Projects
 
@@ -272,6 +274,14 @@ For production, use Apache or Nginx with PHP-FPM. The key security consideration
 
   On shared hosting, a safe location is often a `private/` subdirectory inside your web root (e.g. `/home/user/web/example.com/private/tasssks.sqlite`). This directory is typically outside the web root and within `open_basedir`.
 
+- **Setup token.** First-run setup requires a one-time token (see First Run). To supply your own instead of the generated `setup-token.txt` file next to the database, set `TASSSKS_SETUP_TOKEN` to a long random value before first access:
+
+  ```bash
+  TASSSKS_SETUP_TOKEN=$(openssl rand -hex 16) php -S localhost:2020 index.php
+  ```
+
+  The token is only checked while no users exist; you can remove the variable after setup.
+
 - **Upload directory.** By default uploads are stored in `uploads/` next to `index.php`. Set `TASSSKS_UPLOAD_DIR` to move them outside the web root (recommended for version upgrades). Same examples as above apply:
 
   ```bash
@@ -310,9 +320,9 @@ For production, use Apache or Nginx with PHP-FPM. The key security consideration
   ```
 
 - **Deny direct file access.** The application blocks requests to SQLite files,
-  WAL/SHM/journal sidecars, `.env`, `.git`, `tests.php`, and the upload
-  directory internally, but your web server should also enforce this as a
-  second layer.
+  WAL/SHM/journal sidecars, `.env`, `.git`, `tests.php`, `setup-token.txt`, and
+  the upload directory internally, but your web server should also enforce this
+  as a second layer.
 - **Do not deploy `tests.php` to production.** It is a development-only file.
 
 ### Apache
@@ -338,6 +348,10 @@ location ~ /\.git {
 }
 
 location = /tests.php {
+    deny all;
+}
+
+location ~ /setup-token\.txt$ {
     deny all;
 }
 

@@ -18,6 +18,10 @@ RewriteRule ^ index.php [L]
 
 RewriteRule \.git - [F,L]
 
+<Files "setup-token.txt">
+    Require all denied
+</Files>
+
 <Files "tests.php">
     Require all denied
 </Files>

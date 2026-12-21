@@ -12,7 +12,7 @@
 // When used as PHP built-in server router, serve allowed static files directly
 if (php_sapi_name() === 'cli-server') {
   $uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
-  if ($uri === '/tests.php' || str_starts_with($uri, '/uploads/')) {
+  if ($uri === '/tests.php' || str_starts_with($uri, '/uploads/') || preg_match('#(^|/)setup-token\.txt$#i', $uri)) {
     http_response_code(403);
     return true;
   }
@@ -30,6 +30,7 @@ if (php_sapi_name() === 'cli-server') {
       preg_match('/\.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$/i', $uri)
       || preg_match('/\.(env|git|htaccess|htpasswd|bak)$/i', $uri)
       || str_contains($uri, '/.git')
+      || preg_match('#(^|/)setup-token\.txt$#i', $uri)
     ) {
       http_response_code(403);
       return true;
@@ -469,6 +470,7 @@ if (
   preg_match('/\.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$/i', $requestPath)
   || preg_match('/\.(env|git|htaccess|htpasswd|bak)$/i', $requestPath)
   || str_contains($requestPath, '/.git/')
+  || preg_match('#(^|/)setup-token\.txt$#', $requestPath)
   || $requestPath === '/tests.php'
   || str_starts_with($requestPath, '/uploads/')
 ) {
@@ -620,6 +622,66 @@ function hasUsers(): bool
 function needsSetup(): bool
 {
   return !hasUsers();
+}
+
+function setupTokenFile(): string
+{
+  return dirname(DB_FILE) . '/setup-token.txt';
+}
+
+// One-time token proving server access before the first admin can be created.
+// Returns null (fail closed) when no token can be established: the operator
+// must make the database directory writable or set TASSSKS_SETUP_TOKEN.
+function expectedSetupToken(): ?string
+{
+  $envToken = getenv('TASSSKS_SETUP_TOKEN');
+  if (is_string($envToken) && trim($envToken) !== '') {
+    return trim($envToken);
+  }
+
+  $path = setupTokenFile();
+  for ($attempt = 0; $attempt < 20; $attempt++) {
+    if (is_file($path)) {
+      $contents = @file_get_contents($path);
+      if ($contents === false) {
+        return null;
+      }
+      $token = trim($contents);
+      if ($token !== '') {
+        return $token;
+      }
+      // Empty file: a concurrent request may be mid-write. Wait briefly,
+      // then fail closed rather than overwrite a token someone may hold.
+      usleep(25_000);
+      continue;
+    }
+
+    $handle = @fopen($path, 'x');
+    if ($handle === false) {
+      if (is_file($path)) {
+        continue; // Lost the creation race; read the winner's token.
+      }
+      return null;
+    }
+    @chmod($path, 0600);
+    $token = bin2hex(random_bytes(16));
+    $written = fwrite($handle, $token . "\n");
+    $closed = fclose($handle);
+    if ($written !== strlen($token) + 1 || !$closed) {
+      @unlink($path);
+      return null;
+    }
+    return $token;
+  }
+  return null;
+}
+
+function deleteSetupTokenFile(): void
+{
+  $path = setupTokenFile();
+  if (is_file($path)) {
+    @unlink($path);
+  }
 }
 
 function getCurrentUser(): ?array
@@ -1285,8 +1347,20 @@ function apiAuthStatus(): void
   }
   $smtp = getSmtpSettings();
 
+  // First run: make sure a one-time setup token exists for the operator to
+  // read from the server. Once setup is done, remove any leftover token file
+  // (e.g. if the process died between creating the admin and deleting it).
+  $needsSetup = needsSetup();
+  $setupTokenAvailable = false;
+  if ($needsSetup) {
+    $setupTokenAvailable = expectedSetupToken() !== null;
+  } else {
+    deleteSetupTokenFile();
+  }
+
   jsonResponse([
-    'needs_setup' => needsSetup(),
+    'needs_setup' => $needsSetup,
+    'setup_token_available' => $setupTokenAvailable,
     'authenticated' => $user !== null,
     'user' => $user,
     'password_reset' => passwordResetPending($user),
@@ -1309,9 +1383,10 @@ function apiAuthSetup(): void
   }
 
   $input = getInput();
-  $name = trim($input['name'] ?? '');
-  $email = trim(strtolower($input['email'] ?? ''));
-  $password = $input['password'] ?? '';
+  $name = trim(is_string($input['name'] ?? null) ? $input['name'] : '');
+  $email = trim(strtolower(is_string($input['email'] ?? null) ? $input['email'] : ''));
+  $password = is_string($input['password'] ?? null) ? $input['password'] : '';
+  $setupToken = trim(is_string($input['setup_token'] ?? null) ? $input['setup_token'] : '');
 
   if (!$name || !$email || !$password) {
     jsonResponse(['error' => 'All fields are required'], 400);
@@ -1323,13 +1398,56 @@ function apiAuthSetup(): void
     jsonResponse(['error' => 'Password must be at least 6 characters'], 400);
   }
 
+  $expectedToken = expectedSetupToken();
+  if ($expectedToken === null) {
+    jsonResponse(['error' => 'Setup token could not be created. Make the database directory writable, or set the TASSSKS_SETUP_TOKEN environment variable, then reload. If an empty setup-token.txt file exists next to the database file, delete it and reload.'], 503);
+  }
+  if ($setupToken === '' || !hash_equals($expectedToken, $setupToken)) {
+    jsonResponse(['error' => 'Invalid setup token. Enter the one-time token from setup-token.txt next to the database file on the server, or the TASSSKS_SETUP_TOKEN value if you set one.'], 403);
+  }
+
+  // Hash before taking the write lock so the critical section stays short.
   $hash = password_hash($password, PASSWORD_BCRYPT);
   $db = getDb();
-  $stmt = $db->prepare("INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'admin')");
-  $stmt->execute([$name, $email, $hash]);
-  $userId = (int) $db->lastInsertId();
+  $db->exec('PRAGMA busy_timeout = 5000');
 
-  $recoveryKey = rotateRecoveryKey($userId);
+  $userId = 0;
+  $recoveryKey = '';
+  $inTransaction = false;
+  try {
+    // BEGIN IMMEDIATE serializes concurrent setup attempts; the zero-users
+    // re-check inside the transaction guarantees exactly one first admin.
+    $db->exec('BEGIN IMMEDIATE');
+    $inTransaction = true;
+
+    $count = (int) $db->query("SELECT COUNT(*) as cnt FROM users")->fetch()['cnt'];
+    if ($count > 0) {
+      $db->exec('ROLLBACK');
+      $inTransaction = false;
+      jsonResponse(['error' => 'Setup already completed'], 400);
+    }
+
+    $stmt = $db->prepare("INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'admin')");
+    $stmt->execute([$name, $email, $hash]);
+    $userId = (int) $db->lastInsertId();
+    $recoveryKey = rotateRecoveryKey($userId);
+
+    $db->exec('COMMIT');
+    $inTransaction = false;
+  } catch (Throwable $e) {
+    if ($inTransaction) {
+      try {
+        $db->exec('ROLLBACK');
+      } catch (Throwable) {
+      }
+    }
+    if (stripos($e->getMessage(), 'locked') !== false || stripos($e->getMessage(), 'busy') !== false) {
+      jsonResponse(['error' => 'Setup is already in progress. Reload and try again.'], 503);
+    }
+    throw $e;
+  }
+
+  deleteSetupTokenFile();
 
   session_regenerate_id(true);
   $_SESSION['user_id'] = $userId;
@@ -7262,6 +7380,11 @@ if (isset($_GET['file'])) {
           <label>Password</label>
           <input type="password" id="setup-password" placeholder="Min. 6 characters" autocomplete="new-password">
         </div>
+        <div class="form-group">
+          <label>Setup token</label>
+          <input type="text" id="setup-token" placeholder="One-time setup token" autocomplete="off" spellcheck="false">
+          <div class="form-group-hint">Find it in <code>setup-token.txt</code> next to the database file on the server, or in the <code>TASSSKS_SETUP_TOKEN</code> environment variable if you set one. It proves you control the server and is deleted after setup.</div>
+        </div>
         <button type="submit" class="btn btn-primary w-full">Create Account</button>
       </form>
       <p id="setup-error" class="hidden text-danger mt-3 text-base"></p>
@@ -7773,6 +7896,9 @@ if (isset($_GET['file'])) {
             this.updateAvailable = status.update_available || false;
             if (status.needs_setup) {
               $('#view-setup').removeClass('hidden');
+              if (status.setup_token_available === false) {
+                $('#setup-error').text('Setup token could not be created. Make the database directory writable, or set the TASSSKS_SETUP_TOKEN environment variable, then reload.').removeClass('hidden');
+              }
               setTimeout(() => $('#setup-name').focus(), 100);
             } else if (status.authenticated) {
               this.user = status.user;
@@ -7996,14 +8122,16 @@ if (isset($_GET['file'])) {
           const name = $('#setup-name').val().trim();
           const email = $('#setup-email').val().trim();
           const password = $('#setup-password').val();
-          if (!name || !email || !password) {
+          const setupToken = $('#setup-token').val().trim();
+          if (!name || !email || !password || !setupToken) {
             $('#setup-error').text('All fields are required.').removeClass('hidden');
             return;
           }
           this.api('auth_setup', {
             name,
             email,
-            password
+            password,
+            setup_token: setupToken
           }, 'POST').done(res => {
             if (res.csrf_token) CSRF_TOKEN = res.csrf_token;
             $('#view-setup').addClass('hidden');
@@ -11506,7 +11634,7 @@ if (isset($_GET['file'])) {
                 }
               }); $(document).on('keydown', '#login-email, #login-password', e => {
                 if (e.key === 'Enter') App.login();
-              }); $(document).on('keydown', '#setup-name, #setup-email, #setup-password', e => {
+              }); $(document).on('keydown', '#setup-name, #setup-email, #setup-password, #setup-token', e => {
                 if (e.key === 'Enter') App.setup();
               }); $(App.init.bind(App));
   </script>
