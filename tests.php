@@ -3321,7 +3321,7 @@ section('Updates');
 // auth_status returns version field
 $r = req('auth_status');
 assert_true(isset($r['body']['version']), 'auth_status returns version field');
-assert_eq('0.5.0', $r['body']['version'], 'version matches expected value');
+assert_eq('0.6.0', $r['body']['version'], 'version matches expected value');
 
 // auth_status returns update_available field
 assert_true(array_key_exists('update_available', $r['body']), 'auth_status returns update_available field');
@@ -3402,7 +3402,7 @@ $seedCachedUpdate(null, null);
 // Seed the cache so the suite never downloads the update from GitHub.
 $ins = $updateDb->prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value");
 $ins->execute(['last_update_check_at', date('c')]);
-$ins->execute(['latest_version', '0.5.0']);
+$ins->execute(['latest_version', '0.6.0']);
 $ins->execute(['update_available', '0']);
 $r = req('check_update', [], 'POST', $adminCsrf, $cookieFile);
 assert_eq(200, $r['status'], 'check_update returns 200 from cache');
