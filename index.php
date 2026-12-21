@@ -85,6 +85,9 @@ define('FORCE_HTTPS', getenv('TASSSKS_FORCE_HTTPS') === '1');
 // Default: 1 day. Override with TASSSKS_SESSION_LIFETIME (seconds).
 define('SESSION_LIFETIME', (int) (getenv('TASSSKS_SESSION_LIFETIME') ?: 60 * 60 * 24));
 define('GITHUB_RAW_URL', 'https://raw.githubusercontent.com/Abtz-Labs/tasssks/main/index.php');
+// Cap on downloaded update size (index.php is ~0.4 MB). Anything larger is
+// rejected before it is cached or applied.
+define('MAX_UPDATE_SIZE', 2 * 1024 * 1024);
 
 // ============================================================================
 // DATABASE SETUP
@@ -4413,51 +4416,104 @@ function apiTimeReport(): void
 // API: UPDATES
 // ============================================================================
 
+/**
+ * Validate candidate update content. Returns [error|null, version|null].
+ *
+ * The sha256 stored at check time (latest_content_sha256) only detects
+ * tampering of the cached content between check and apply; it is NOT a
+ * signature and does not authenticate the download itself. Signed releases
+ * (or a pinned hash published out of band) remain an owner decision.
+ */
+function validateUpdateContent(string $content): array
+{
+  if (strlen($content) > MAX_UPDATE_SIZE) {
+    return ['Update content exceeds maximum size', null];
+  }
+  if (!preg_match('/^<\?php\s/', $content)) {
+    return ['Update content is not PHP', null];
+  }
+  if (!preg_match("/define\('APP_VERSION',\s*'([^']+)'\)/", $content, $m) || empty($m[1])) {
+    return ['Invalid remote version format', null];
+  }
+  try {
+    token_get_all($content, TOKEN_PARSE);
+  } catch (ParseError $e) {
+    return ['Update content failed syntax check', null];
+  }
+  return [null, $m[1]];
+}
+
+// Drop cached update state and allow an immediate re-check. Used when the
+// cached content fails verification, so a tampered/stale cache cannot be
+// retried and the 24h check cache does not block fetching a fresh copy.
+function clearCachedUpdate(): void
+{
+  getDb()->exec("DELETE FROM settings WHERE key IN ('update_available', 'latest_content', 'latest_content_sha256', 'last_update_check_at')");
+}
+
 function apiCheckUpdate(): void
 {
   requireAdmin();
   $db = getDb();
 
-  // Return cached result if checked within 24h
+  // Return cached result if checked within 24h. A legacy cache that claims
+  // an update is available but has no integrity hash (pre-hash installs)
+  // is not usable by apply_update, so fall through and re-fetch instead.
   $lastCheck = $db->query("SELECT value FROM settings WHERE key = 'last_update_check_at'")->fetch();
   if ($lastCheck && $lastCheck['value']) {
     $lastTime = strtotime($lastCheck['value']);
     if ($lastTime && (time() - $lastTime) < 86400) {
       $latest = $db->query("SELECT value FROM settings WHERE key = 'latest_version'")->fetch();
       $flag = $db->query("SELECT value FROM settings WHERE key = 'update_available'")->fetch();
-      jsonResponse([
-        'update_available' => $flag && $flag['value'] === '1',
-        'latest_version' => $latest ? $latest['value'] : APP_VERSION,
-        'current_version' => APP_VERSION,
-        'last_checked' => $lastCheck['value'],
-      ]);
+      $hashRow = $db->query("SELECT value FROM settings WHERE key = 'latest_content_sha256'")->fetch();
+      $available = $flag && $flag['value'] === '1';
+      if (!$available || ($hashRow && preg_match('/^[a-f0-9]{64}$/', $hashRow['value']))) {
+        jsonResponse([
+          'update_available' => $available,
+          'latest_version' => $latest ? $latest['value'] : APP_VERSION,
+          'current_version' => APP_VERSION,
+          'last_checked' => $lastCheck['value'],
+        ]);
+      }
     }
   }
 
-  // Fetch from GitHub
+  // Fetch from GitHub. No redirects (the pinned raw URL must answer
+  // directly), HTTP 200 required, and the read is capped at
+  // MAX_UPDATE_SIZE + 1 bytes so an oversize body is detected without
+  // buffering it whole.
   $ctx = stream_context_create(['http' => [
     'method' => 'GET',
     'header' => "User-Agent: Tasssks/" . APP_VERSION . "\r\n",
     'timeout' => 10,
     'ignore_errors' => true,
+    'follow_location' => 0,
   ]]);
-  $content = @file_get_contents(GITHUB_RAW_URL, false, $ctx);
-  if ($content === false) {
+  $content = @file_get_contents(GITHUB_RAW_URL, false, $ctx, 0, MAX_UPDATE_SIZE + 1);
+  $statusLine = $http_response_header[0] ?? '';
+  if ($content === false || !preg_match('#^HTTP/\S+\s+200\b#', $statusLine)) {
     jsonResponse(['error' => 'Failed to fetch update info'], 502);
   }
 
-  // Parse version
-  if (!preg_match("/define\('APP_VERSION',\s*'([^']+)'\)/", $content, $m)) {
-    jsonResponse(['error' => 'Invalid remote version format'], 502);
+  // Sanity: size cap, PHP opening tag, version marker, parseable syntax.
+  [$error, $latestVersion] = validateUpdateContent($content);
+  if ($error !== null) {
+    jsonResponse(['error' => $error], 502);
   }
-  $latestVersion = $m[1];
   $available = version_compare(APP_VERSION, $latestVersion, '<');
 
   $now = date('c');
   setSetting('latest_version', $latestVersion);
   setSetting('update_available', $available ? '1' : '0');
   setSetting('last_update_check_at', $now);
-  setSetting('latest_content', $content);
+  if ($available) {
+    // Cache content together with its sha256; apply_update refuses to
+    // install anything whose hash no longer matches.
+    setSetting('latest_content', $content);
+    setSetting('latest_content_sha256', hash('sha256', $content));
+  } else {
+    $db->exec("DELETE FROM settings WHERE key IN ('latest_content', 'latest_content_sha256')");
+  }
 
   jsonResponse([
     'update_available' => $available,
@@ -4479,31 +4535,75 @@ function apiApplyUpdate(): void
   }
   $content = $contentRow['value'];
 
-  // Sanity check
-  if (!preg_match("/define\('APP_VERSION',\s*'([^']+)'\)/", $content, $m) || empty($m[1])) {
-    jsonResponse(['error' => 'Cached content is invalid'], 400);
+  // Integrity: the cached content must still hash to the value recorded
+  // when it was fetched. A missing hash (legacy cache) or a mismatch
+  // (tampered cache) fails closed; the cache is purged so the admin
+  // re-checks instead of retrying the same bytes.
+  $hashRow = $db->query("SELECT value FROM settings WHERE key = 'latest_content_sha256'")->fetch();
+  if (!$hashRow || !preg_match('/^[a-f0-9]{64}$/', $hashRow['value'])) {
+    clearCachedUpdate();
+    jsonResponse(['error' => 'Cached update has no integrity hash. Run check_update first.'], 400);
   }
-  $newVersion = $m[1];
+  if (!hash_equals($hashRow['value'], hash('sha256', $content))) {
+    clearCachedUpdate();
+    jsonResponse(['error' => 'Cached update failed integrity check. Run check_update again.'], 400);
+  }
+
+  // Sanity check (size, PHP, version marker, syntax) before touching disk.
+  [$error, $newVersion] = validateUpdateContent($content);
+  if ($error !== null) {
+    clearCachedUpdate();
+    jsonResponse(['error' => $error], 400);
+  }
   if (!version_compare($newVersion, APP_VERSION, '>')) {
+    clearCachedUpdate();
     jsonResponse(['error' => 'No newer version available'], 400);
   }
 
-  // Backup current file
-  $bakPath = __DIR__ . '/index.php.bak';
+  // Backup current file beside the database (outside the web root when
+  // the DB lives there; the .bak extension is blocklisted either way),
+  // readable only by the owner.
+  $dbDir = dirname(DB_FILE);
+  if ($dbDir === '.' || $dbDir === '') $dbDir = __DIR__;
+  $bakPath = $dbDir . '/index.php.bak';
+  @unlink($bakPath);
   if (!copy(__DIR__ . '/index.php', $bakPath)) {
     jsonResponse(['error' => 'Failed to create backup'], 500);
   }
+  @chmod($bakPath, 0600);
 
-  // Write new content
+  // Write to a temp file in the same directory, verify it, then rename
+  // over index.php atomically — a crash mid-write can no longer leave a
+  // truncated index.php being served. The original stays untouched
+  // until the rename, so no restore step is needed on failure.
   $previousVersion = APP_VERSION;
-  if (file_put_contents(__DIR__ . '/index.php', $content) === false) {
-    // Restore from backup
-    @copy($bakPath, __DIR__ . '/index.php');
-    jsonResponse(['error' => 'Failed to write update. Restored from backup.'], 500);
+  $indexPath = __DIR__ . '/index.php';
+  $tmpPath = @tempnam(__DIR__, '.index-update-');
+  $written = false;
+  if ($tmpPath !== false) {
+    $fh = @fopen($tmpPath, 'wb');
+    if ($fh !== false) {
+      $written = fwrite($fh, $content) === strlen($content);
+      if ($written) {
+        fflush($fh);
+        if (function_exists('fsync')) @fsync($fh);
+      }
+      fclose($fh);
+    }
+  }
+  if (!$written || !hash_equals($hashRow['value'], (string) @hash_file('sha256', $tmpPath))) {
+    if ($tmpPath !== false) @unlink($tmpPath);
+    jsonResponse(['error' => 'Failed to write update.'], 500);
+  }
+  $perms = @fileperms($indexPath);
+  @chmod($tmpPath, $perms ? ($perms & 0777) : 0644);
+  if (!@rename($tmpPath, $indexPath)) {
+    @unlink($tmpPath);
+    jsonResponse(['error' => 'Failed to write update.'], 500);
   }
 
   // Clear update state
-  $db->exec("DELETE FROM settings WHERE key IN ('update_available', 'latest_content')");
+  $db->exec("DELETE FROM settings WHERE key IN ('update_available', 'latest_content', 'latest_content_sha256')");
 
   jsonResponse([
     'ok' => true,

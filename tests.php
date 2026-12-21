@@ -3516,9 +3516,73 @@ assert_eq(403, $r['status'], 'check_update requires admin');
 $r = req('apply_update', [], 'POST', $adminCsrf, $cookieFile);
 assert_eq(400, $r['status'], 'apply_update fails without prior check');
 
-// check_update succeeds for admin (will fail to fetch from GitHub in test, but endpoint works)
+// apply_update integrity: cached content is only installed if it still
+// matches the sha256 recorded at check time and passes sanity checks
+// (size cap, PHP opening tag, version marker, syntax). Seed the settings
+// cache directly so no network fetch is involved; every case must be
+// rejected with 400 and leave index.php untouched.
+$updateDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$seedCachedUpdate = function (?string $content, ?string $hash) use ($updateDb) {
+  $updateDb->exec("DELETE FROM settings WHERE key IN ('latest_content', 'latest_content_sha256', 'update_available', 'last_update_check_at')");
+  $ins = $updateDb->prepare("INSERT INTO settings (key, value) VALUES (?, ?)");
+  if ($content !== null) $ins->execute(['latest_content', $content]);
+  if ($hash !== null) $ins->execute(['latest_content_sha256', $hash]);
+};
+$indexHashBefore = hash_file('sha256', __DIR__ . '/index.php');
+$validUpdate = "<?php\ndefine('APP_VERSION', '99.0.0');\n";
+
+// Tampered cache: content changed after its hash was recorded
+$seedCachedUpdate($validUpdate, hash('sha256', 'the originally fetched content'));
+$r = req('apply_update', [], 'POST', $adminCsrf, $cookieFile);
+assert_eq(400, $r['status'], 'apply_update rejects tampered cached content (hash mismatch)');
+assert_true(str_contains($r['body']['error'] ?? '', 'integrity'), 'hash mismatch reports an integrity error');
+
+// Legacy cache without an integrity hash fails closed
+$seedCachedUpdate($validUpdate, null);
+$r = req('apply_update', [], 'POST', $adminCsrf, $cookieFile);
+assert_eq(400, $r['status'], 'apply_update rejects cached content with no integrity hash');
+assert_true(str_contains($r['body']['error'] ?? '', 'integrity'), 'missing hash reports an integrity error');
+
+// Non-PHP content, even with a matching hash
+$nonPhp = "<html>define('APP_VERSION', '99.0.0')</html>";
+$seedCachedUpdate($nonPhp, hash('sha256', $nonPhp));
+$r = req('apply_update', [], 'POST', $adminCsrf, $cookieFile);
+assert_eq(400, $r['status'], 'apply_update rejects non-PHP cached content');
+assert_true(str_contains($r['body']['error'] ?? '', 'not PHP'), 'non-PHP content reports a PHP error');
+
+// Oversize content (> MAX_UPDATE_SIZE, 2 MB), even with a matching hash
+$oversize = $validUpdate . '//' . str_repeat('a', 2 * 1024 * 1024);
+$seedCachedUpdate($oversize, hash('sha256', $oversize));
+$r = req('apply_update', [], 'POST', $adminCsrf, $cookieFile);
+assert_eq(400, $r['status'], 'apply_update rejects oversize cached content');
+assert_true(str_contains($r['body']['error'] ?? '', 'maximum size'), 'oversize content reports a size error');
+
+// Syntactically invalid PHP, even with a matching hash
+$broken = "<?php\ndefine('APP_VERSION', '99.0.0');\nfunction broken( {\n";
+$seedCachedUpdate($broken, hash('sha256', $broken));
+$r = req('apply_update', [], 'POST', $adminCsrf, $cookieFile);
+assert_eq(400, $r['status'], 'apply_update rejects syntactically invalid cached content');
+assert_true(str_contains($r['body']['error'] ?? '', 'syntax'), 'invalid PHP reports a syntax error');
+
+// Non-newer version, even with a matching hash
+$older = "<?php\ndefine('APP_VERSION', '0.1.0');\n";
+$seedCachedUpdate($older, hash('sha256', $older));
+$r = req('apply_update', [], 'POST', $adminCsrf, $cookieFile);
+assert_eq(400, $r['status'], 'apply_update rejects non-newer cached version');
+assert_true(str_contains($r['body']['error'] ?? '', 'No newer version'), 'non-newer version reports no newer version');
+
+assert_eq($indexHashBefore, hash_file('sha256', __DIR__ . '/index.php'), 'rejected updates leave index.php untouched');
+$seedCachedUpdate(null, null);
+
+// check_update serves a fresh (<24h) cached result without fetching.
+// Seed the cache so the suite never downloads the update from GitHub.
+$ins = $updateDb->prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value");
+$ins->execute(['last_update_check_at', date('c')]);
+$ins->execute(['latest_version', '0.5.0']);
+$ins->execute(['update_available', '0']);
 $r = req('check_update', [], 'POST', $adminCsrf, $cookieFile);
-assert_true(in_array($r['status'], [200, 502]), 'check_update returns 200 or 502 (network)');
+assert_eq(200, $r['status'], 'check_update returns 200 from cache');
+assert_eq(false, $r['body']['update_available'], 'check_update reports no update from seeded cache');
 
 // GITHUB_RAW_URL defined in CONFIGURATION section (before API router)
 $source = file_get_contents(__DIR__ . '/index.php');
