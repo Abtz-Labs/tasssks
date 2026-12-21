@@ -412,7 +412,9 @@ assert_true(!empty($r['body']['password_reset']), 'second login still requires p
 // An earlier session can finish the reset without the current password.
 $r = req('account_update', ['name' => 'Member', 'email' => 'member@test.com', 'password' => 'newpass1'], 'POST', $memberCsrf, $memberCookie);
 assert_eq(200, $r['status'], 'forced password reset works from an earlier session');
-assert_true(empty($r['body']['recovery_key']), 'forced reset keeps the recovery key shown at login');
+assert_true(!empty($r['body']['recovery_key']), 'forced reset completion returns a rotated recovery key');
+assert_true($r['body']['recovery_key'] !== $memberRecoveryKey, 'forced reset supersedes the recovery key shown at login');
+$memberRecoveryKey = $r['body']['recovery_key'];
 
 $r = req('auth_status', [], 'GET', '', $memberSecondCookie);
 assert_eq(false, $r['body']['authenticated'], 'password change invalidates other member sessions');
@@ -1470,6 +1472,15 @@ $r = req('auth_login', ['email' => 'admin@test.com', 'recovery_key' => $formatte
 assert_eq(200, $r['status'], 'formatted recovery key (with dashes) works');
 $rkCsrf = $r['body']['csrf_token'];
 
+// While the forced reset is pending, other account actions are refused.
+$r = req('regenerate_recovery_key', ['password' => 'admin123'], 'POST', $rkCsrf, $rkCookie);
+assert_eq(403, $r['status'], 'regenerate recovery key blocked while password reset pending');
+assert_eq('password_reset_required', $r['body']['code'] ?? null, 'blocked regenerate returns password_reset_required code');
+
+// Complete the forced reset (keeping the same password), then regenerate.
+$r = req('account_update', ['name' => 'Admin', 'email' => 'admin@test.com', 'password' => 'admin123'], 'POST', $rkCsrf, $rkCookie);
+assert_eq(200, $r['status'], 'forced reset completion after recovery login succeeds');
+
 // Regenerate recovery key from account
 $r = req('regenerate_recovery_key', ['password' => 'admin123'], 'POST', $rkCsrf, $rkCookie);
 assert_eq(200, $r['status'], 'regenerate recovery key succeeds');
@@ -1863,6 +1874,9 @@ $sessionCookie2 = tempnam(sys_get_temp_dir(), 'kanban_session2_');
 $r = req('auth_login', ['email' => 'session@test.com', 'password' => 'session1'], 'POST', '', $sessionCookie);
 assert_eq(200, $r['status'], 'session test user login');
 $sessionCsrf = $r['body']['csrf_token'];
+assert_true(!empty($r['body']['password_reset']), 'session test user first login requires password reset');
+$r = req('account_update', ['name' => 'Session User', 'email' => 'session@test.com', 'password' => 'session1'], 'POST', $sessionCsrf, $sessionCookie);
+assert_eq(200, $r['status'], 'session test user completes forced password reset');
 $r = req('auth_login', ['email' => 'session@test.com', 'password' => 'session1'], 'POST', '', $sessionCookie2);
 assert_eq(200, $r['status'], 'session test user second login');
 
@@ -2121,6 +2135,111 @@ assert_eq(0, count($r['body']), 'no tokens after revoke');
 $r = req('revoke_api_token', ['id' => 99999], 'POST', $adminCsrf);
 assert_eq(404, $r['status'], 'revoke non-existent token returns 404');
 
+// ─── FORCED PASSWORD RESET GATE ─────────────────────────
+// A temp-password session must have no privilege beyond changing the
+// password, checking status, and logging out (pentest Finding 4).
+section('Forced Password Reset Gate');
+
+$r = req('create_project', ['name' => 'Gate Project'], 'POST', $adminCsrf);
+$gateProjectId = $r['body']['id'];
+$r = req('list_columns', ['project_id' => $gateProjectId]);
+$gateColId = $r['body'][0]['id'];
+$r = req('create_card', ['column_id' => $gateColId, 'title' => 'Gate card'], 'POST', $adminCsrf);
+$gateCardId = $r['body']['id'];
+
+$r = req('team_add', ['name' => 'Gate User', 'email' => 'gate@test.com', 'password' => 'gate123', 'role' => 'member'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'create gate test user');
+$gateUserId = $r['body']['id'];
+
+// A pre-existing API token for the pending user (inserted directly, as a
+// token minted before the reset was imposed would exist).
+$gateTokenRaw = bin2hex(random_bytes(32));
+$gateTokenHash = hash('sha256', $gateTokenRaw);
+$testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+$testDb->exec("INSERT INTO api_tokens (user_id, name, token_hash) VALUES ($gateUserId, 'Gate Token', '$gateTokenHash')");
+$testDb = null;
+
+$gateCookie = tempnam(sys_get_temp_dir(), 'kanban_gate_');
+$r = req('auth_login', ['email' => 'gate@test.com', 'password' => 'gate123'], 'POST', '', $gateCookie);
+assert_eq(200, $r['status'], 'gate user login with temporary password');
+assert_true(!empty($r['body']['password_reset']), 'gate user login requires password reset');
+$gateCsrf = $r['body']['csrf_token'];
+$gateLoginRecoveryKey = $r['body']['recovery_key'] ?? '';
+
+$r = req('auth_status', [], 'GET', '', $gateCookie);
+assert_eq(200, $r['status'], 'auth_status allowed while password reset pending');
+assert_eq(true, $r['body']['password_reset'] ?? null, 'auth_status reports password_reset pending');
+
+$r = req('list_projects', [], 'GET', '', $gateCookie);
+assert_eq(403, $r['status'], 'list_projects blocked while password reset pending');
+assert_eq('password_reset_required', $r['body']['code'] ?? null, 'list_projects block returns password_reset_required code');
+
+$r = req('create_api_token', ['name' => 'Gate minted'], 'POST', $gateCsrf, $gateCookie);
+assert_eq(403, $r['status'], 'create_api_token blocked while password reset pending');
+assert_eq('password_reset_required', $r['body']['code'] ?? null, 'create_api_token block returns password_reset_required code');
+
+$r = req('delete_card', ['id' => $gateCardId], 'POST', $gateCsrf, $gateCookie);
+assert_eq(403, $r['status'], 'delete_card blocked while password reset pending');
+assert_eq('password_reset_required', $r['body']['code'] ?? null, 'delete_card block returns password_reset_required code');
+
+$r = req('list_cards', ['project_id' => $gateProjectId]);
+assert_true(in_array($gateCardId, array_column($r['body'], 'id')), 'gate card survives blocked delete');
+
+$r = req('account_update', ['name' => 'Gate Renamed', 'email' => 'gate@test.com'], 'POST', $gateCsrf, $gateCookie);
+assert_eq(403, $r['status'], 'profile-only account_update blocked while password reset pending');
+assert_eq('password_reset_required', $r['body']['code'] ?? null, 'profile-only update block returns password_reset_required code');
+
+$r = reqBearer('list_projects', $gateTokenRaw);
+assert_eq(403, $r['status'], 'bearer token blocked while password reset pending');
+assert_eq('password_reset_required', $r['body']['code'] ?? null, 'bearer block returns password_reset_required code');
+
+// Password change works without the current password; bundled profile
+// changes are ignored until the reset completes.
+$r = req('account_update', ['name' => 'Gate Renamed', 'email' => 'gate2@test.com', 'password' => 'gatepass1'], 'POST', $gateCsrf, $gateCookie);
+assert_eq(200, $r['status'], 'forced password change succeeds');
+assert_true(!empty($r['body']['recovery_key']), 'forced password change returns rotated recovery key');
+assert_true($r['body']['recovery_key'] !== $gateLoginRecoveryKey, 'recovery key rotated on forced reset completion');
+
+$r = req('auth_status', [], 'GET', '', $gateCookie);
+assert_eq(false, $r['body']['password_reset'] ?? null, 'auth_status clear after forced password change');
+assert_eq('gate@test.com', $r['body']['user']['email'] ?? null, 'email change bundled with forced reset is ignored');
+assert_eq('Gate User', $r['body']['user']['name'] ?? null, 'name change bundled with forced reset is ignored');
+
+// Full access is restored after the change.
+$r = req('list_projects', [], 'GET', '', $gateCookie);
+assert_eq(200, $r['status'], 'list_projects allowed after forced password change');
+
+$r = req('create_api_token', ['name' => 'Gate after reset'], 'POST', $gateCsrf, $gateCookie);
+assert_eq(200, $r['status'], 'create_api_token allowed after forced password change');
+$gateNewToken = $r['body']['token'] ?? '';
+
+$r = reqBearer('list_projects', $gateNewToken);
+assert_eq(200, $r['status'], 'new bearer token works after forced password change');
+
+$r = reqBearer('list_projects', $gateTokenRaw);
+assert_eq(401, $r['status'], 'pre-reset bearer token revoked by password change');
+
+$r = req('delete_card', ['id' => $gateCardId], 'POST', $gateCsrf, $gateCookie);
+assert_eq(200, $r['status'], 'delete_card allowed after forced password change');
+
+// Logout is allowed while a reset is pending.
+$r = req('team_reset_password', ['id' => $gateUserId, 'password' => 'gate456'], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'admin re-resets gate user password');
+$r = req('auth_login', ['email' => 'gate@test.com', 'password' => 'gate456'], 'POST', '', $gateCookie);
+assert_eq(200, $r['status'], 'gate user login with new temporary password');
+assert_true(!empty($r['body']['password_reset']), 'gate user pending again after admin reset');
+$gateCsrf = $r['body']['csrf_token'];
+$r = req('auth_logout', [], 'POST', $gateCsrf, $gateCookie);
+assert_eq(200, $r['status'], 'logout allowed while password reset pending');
+$r = req('auth_status', [], 'GET', '', $gateCookie);
+assert_eq(false, $r['body']['authenticated'], 'not authenticated after pending-reset logout');
+@unlink($gateCookie);
+
+$r = req('team_remove', ['id' => $gateUserId], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'remove gate test user');
+$r = req('delete_project', ['id' => $gateProjectId], 'POST', $adminCsrf);
+assert_eq(200, $r['status'], 'delete gate test project');
+
 // ─── TAGS ──────────────────────────────────────────────
 section('Tags');
 
@@ -2232,6 +2351,8 @@ $timeMemberTokenRaw = bin2hex(random_bytes(32));
 $timeMemberTokenHash = hash('sha256', $timeMemberTokenRaw);
 $testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $testDb->exec("INSERT INTO api_tokens (user_id, name, token_hash) VALUES ($timeMemberId, 'Time Member Token', '$timeMemberTokenHash')");
+// Simulate the member having completed the forced password reset.
+$testDb->exec("UPDATE users SET password_reset_required = 0 WHERE id = $timeMemberId");
 $testDb = null;
 usleep(50_000);
 
