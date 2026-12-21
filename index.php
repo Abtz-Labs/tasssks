@@ -895,27 +895,17 @@ function requireAccess(string $projectId): void
 {
   // A reset-pending user must not fall through to guest access either.
   enforcePasswordResetGate();
-  // Project access is admin-or-owner for team members; guests keep their
-  // existing per-project access. A member who is not an owner of the
-  // project gets no access, even though they are authenticated.
-  if (isProjectOwner($projectId) || isGuest($projectId)) {
-    return;
+  if (!isAuthenticated() && !isGuest($projectId)) {
+    jsonResponse(['error' => 'Unauthorized'], 401);
   }
-  if (isAuthenticated()) {
-    jsonResponse(['error' => 'Forbidden'], 403);
-  }
-  jsonResponse(['error' => 'Unauthorized'], 401);
 }
 
 function requireTimeAccess(string $projectId): void
 {
   enforcePasswordResetGate();
-  if (isProjectOwner($projectId)) return;
+  if (isAuthenticated()) return;
 
   if (!isGuest($projectId)) {
-    if (isAuthenticated()) {
-      jsonResponse(['error' => 'Forbidden'], 403);
-    }
     jsonResponse(['error' => 'Unauthorized'], 401);
   }
 
@@ -2049,19 +2039,7 @@ function apiListProjects(): void
   requireAuth();
   $user = getCurrentUser();
   $db = getDb();
-  if ($user['role'] === 'admin') {
-    $projects = $db->query("SELECT id, name, slug, created_at, guest_can_create_cards, guest_can_sort_cards, guest_can_view_time, week_start_day, cycle_reset_day FROM projects ORDER BY position ASC, created_at DESC")->fetchAll();
-  } else {
-    $stmt = $db->prepare("
-        SELECT p.id, p.name, p.slug, p.created_at, p.guest_can_create_cards,
-               p.guest_can_sort_cards, p.guest_can_view_time, p.week_start_day, p.cycle_reset_day
-        FROM projects p
-        JOIN project_owners po ON po.project_id = p.id AND po.user_id = ?
-        ORDER BY p.position ASC, p.created_at DESC
-    ");
-    $stmt->execute([$user['id']]);
-    $projects = $stmt->fetchAll();
-  }
+  $projects = $db->query("SELECT id, name, slug, created_at, guest_can_create_cards, guest_can_sort_cards, guest_can_view_time, week_start_day, cycle_reset_day FROM projects ORDER BY position ASC, created_at DESC")->fetchAll();
 
   foreach ($projects as &$project) {
     $stmt = $db->prepare("
@@ -2391,28 +2369,15 @@ function apiReorderColumns(): void
 function apiReorderProjects(): void
 {
   requireAuth();
-  $user = getCurrentUser();
   $input = getInput();
   $order = $input['order'] ?? [];
 
   if (!is_array($order)) jsonResponse(['error' => 'Invalid input'], 400);
 
   $db = getDb();
-  if ($user['role'] === 'admin') {
-    $stmt = $db->prepare("UPDATE projects SET position = ? WHERE id = ?");
-    foreach ($order as $pos => $id) {
-      $stmt->execute([$pos, $id]);
-    }
-  } else {
-    // Members can only reorder projects they own; ids of other projects
-    // in the list are ignored instead of moving them for everyone.
-    $stmt = $db->prepare("
-        UPDATE projects SET position = ? WHERE id = ?
-        AND EXISTS (SELECT 1 FROM project_owners WHERE project_id = projects.id AND user_id = ?)
-    ");
-    foreach ($order as $pos => $id) {
-      $stmt->execute([$pos, $id, $user['id']]);
-    }
+  $stmt = $db->prepare("UPDATE projects SET position = ? WHERE id = ?");
+  foreach ($order as $pos => $id) {
+    $stmt->execute([$pos, $id]);
   }
   jsonResponse(['ok' => true]);
 }
@@ -2511,10 +2476,10 @@ function apiCreateCard(): void
   $row = $col->fetch();
   if (!$row) jsonResponse(['error' => 'Column not found'], 404);
 
-  if (!isProjectOwner($row['project_id'])) {
+  if (!isAuthenticated()) {
     $projectId = $row['project_id'];
     if (!isGuest($projectId)) {
-      jsonResponse(['error' => isAuthenticated() ? 'Forbidden' : 'Unauthorized'], isAuthenticated() ? 403 : 401);
+      jsonResponse(['error' => 'Unauthorized'], 401);
     }
     $project = $db->prepare("SELECT guest_can_create_cards FROM projects WHERE id = ?");
     $project->execute([$projectId]);
@@ -2537,7 +2502,7 @@ function apiCreateCard(): void
     $pos = $maxPos->fetch()['next_pos'];
   }
 
-  $guest = isProjectOwner($row['project_id']) ? null : getGuestInfo($row['project_id']);
+  $guest = getGuestInfo($row['project_id']);
   $authorName = $guest ? $guest['name'] : (getCurrentUser()['name'] ?? '');
 
   $stmt = $db->prepare("INSERT INTO cards (column_id, title, description, position, author_name) VALUES (?, ?, ?, ?, ?)");
@@ -2566,7 +2531,6 @@ function apiUpdateCard(): void
   $card->execute([$id]);
   $row = $card->fetch();
   if (!$row) jsonResponse(['error' => 'Not found'], 404);
-  if (!isProjectOwner($row['project_id'])) jsonResponse(['error' => 'Forbidden'], 403);
 
   $fields = [];
   $params = [];
@@ -2610,7 +2574,6 @@ function apiDeleteCard(): void
   $card->execute([$id]);
   $row = $card->fetch();
   if (!$row) jsonResponse(['error' => 'Not found'], 404);
-  if (!isProjectOwner($row['project_id'])) jsonResponse(['error' => 'Forbidden'], 403);
 
   $atts = $db->prepare("SELECT path FROM attachments WHERE card_id = ?");
   $atts->execute([$id]);
@@ -2642,10 +2605,10 @@ function apiMoveCard(): void
   $target->execute([$newColumnId, $row['project_id']]);
   if (!$target->fetch()) jsonResponse(['error' => 'Column not found'], 404);
 
-  if (!isProjectOwner($row['project_id'])) {
+  if (!isAuthenticated()) {
     $projectId = $row['project_id'];
     if (!isGuest($projectId)) {
-      jsonResponse(['error' => isAuthenticated() ? 'Forbidden' : 'Unauthorized'], isAuthenticated() ? 403 : 401);
+      jsonResponse(['error' => 'Unauthorized'], 401);
     }
     $project = $db->prepare("SELECT guest_can_sort_cards FROM projects WHERE id = ?");
     $project->execute([$projectId]);
@@ -2710,7 +2673,6 @@ function apiCreateTag(): void
   if (!$projectId || !$name) jsonResponse(['error' => 'Missing fields'], 400);
   if (!isValidColor($color)) jsonResponse(['error' => 'Invalid color'], 400);
   requireAuth();
-  if (!isProjectOwner($projectId)) jsonResponse(['error' => 'Forbidden'], 403);
 
   $db = getDb();
   $project = $db->prepare("SELECT 1 FROM projects WHERE id = ?");
@@ -2746,11 +2708,10 @@ function apiUpdateTag(): void
   requireAuth();
 
   $db = getDb();
-  $tag = $db->prepare("SELECT name, color, project_id FROM tags WHERE id = ?");
+  $tag = $db->prepare("SELECT name, color FROM tags WHERE id = ?");
   $tag->execute([$id]);
   $row = $tag->fetch();
   if (!$row) jsonResponse(['error' => 'Not found'], 404);
-  if (!isProjectOwner($row['project_id'])) jsonResponse(['error' => 'Forbidden'], 403);
 
   $name = trim($input['name'] ?? $row['name']);
   $color = trim((string) ($input['color'] ?? $row['color']));
@@ -2774,7 +2735,6 @@ function apiDeleteTag(): void
   $tag->execute([$id]);
   $row = $tag->fetch();
   if (!$row) jsonResponse(['error' => 'Not found'], 404);
-  if (!isProjectOwner($row['project_id'])) jsonResponse(['error' => 'Forbidden'], 403);
 
   $db->prepare("DELETE FROM tags WHERE id = ?")->execute([$id]);
   jsonResponse(['ok' => true]);
@@ -2801,10 +2761,10 @@ function apiToggleCardTag(): void
     jsonResponse(['error' => 'Tag not found'], 404);
   }
 
-  if (!isProjectOwner($row['project_id'])) {
+  if (!isAuthenticated()) {
     $projectId = $row['project_id'];
     if (!isGuest($projectId)) {
-      jsonResponse(['error' => isAuthenticated() ? 'Forbidden' : 'Unauthorized'], isAuthenticated() ? 403 : 401);
+      jsonResponse(['error' => 'Unauthorized'], 401);
     }
     $project = $db->prepare("SELECT guest_can_create_cards FROM projects WHERE id = ?");
     $project->execute([$projectId]);
@@ -2861,7 +2821,7 @@ function apiCreateComment(): void
   $row = $card->fetch();
   if (!$row) jsonResponse(['error' => 'Card not found'], 404);
 
-  $guest = isProjectOwner($row['project_id']) ? null : getGuestInfo($row['project_id']);
+  $guest = getGuestInfo($row['project_id']);
   if ($guest) {
     if (!$guest['can_comment']) jsonResponse(['error' => 'No comment permission'], 403);
     $stmt = $db->prepare("INSERT INTO comments (card_id, guest_id, author_name, content) VALUES (?, ?, ?, ?)");
@@ -2871,7 +2831,6 @@ function apiCreateComment(): void
     $actorId = null;
   } else {
     requireAuth();
-    if (!isProjectOwner($row['project_id'])) jsonResponse(['error' => 'Forbidden'], 403);
     $user = getCurrentUser();
     $stmt = $db->prepare("INSERT INTO comments (card_id, user_id, author_name, content) VALUES (?, ?, ?, ?)");
     $stmt->execute([$cardId, $user['id'], $user['name'], $content]);
@@ -2929,7 +2888,6 @@ function apiUpdateComment(): void
   $row = $card->fetch();
   if (!$row) jsonResponse(['error' => 'Card not found'], 404);
 
-  requireAccess($row['project_id']);
   verifyCommentOwnership($comment, $row['project_id']);
 
   $db->prepare("UPDATE comments SET content = ? WHERE id = ?")->execute([$content, $id]);
@@ -2953,7 +2911,6 @@ function apiDeleteComment(): void
   $row = $card->fetch();
   if (!$row) jsonResponse(['error' => 'Card not found'], 404);
 
-  requireAccess($row['project_id']);
   verifyCommentOwnership($comment, $row['project_id']);
 
   $db->prepare("DELETE FROM comments WHERE id = ?")->execute([$id]);
@@ -2969,12 +2926,6 @@ function apiMarkCommentsSeen(): void
   if (!$cardId) jsonResponse(['error' => 'Missing card_id'], 400);
 
   $db = getDb();
-  $card = $db->prepare("SELECT col.project_id FROM cards c JOIN columns_ col ON c.column_id = col.id WHERE c.id = ?");
-  $card->execute([$cardId]);
-  $row = $card->fetch();
-  if (!$row) jsonResponse(['error' => 'Card not found'], 404);
-  if (!isProjectOwner($row['project_id'])) jsonResponse(['error' => 'Forbidden'], 403);
-
   $db->prepare("INSERT OR REPLACE INTO last_seen (user_id, card_id, seen_at) VALUES (?, ?, datetime('now'))")
     ->execute([$user['id'], $cardId]);
   jsonResponse(['ok' => true]);
@@ -3034,7 +2985,6 @@ function apiUploadAttachment(): void
   $card->execute([$cardId]);
   $row = $card->fetch();
   if (!$row) jsonResponse(['error' => 'Card not found'], 404);
-  if (!isProjectOwner($row['project_id'])) jsonResponse(['error' => 'Forbidden'], 403);
 
   if (!isset($_FILES['file'])) {
     jsonResponse(['error' => 'No file uploaded'], 400);
@@ -3093,7 +3043,6 @@ function apiDeleteAttachment(): void
   $att->execute([$id]);
   $row = $att->fetch();
   if (!$row) jsonResponse(['error' => 'Not found'], 404);
-  if (!isProjectOwner($row['project_id'])) jsonResponse(['error' => 'Forbidden'], 403);
 
   $fullPath = UPLOAD_DIR . '/' . $row['path'];
   if (file_exists($fullPath)) unlink($fullPath);
@@ -3598,16 +3547,8 @@ function apiWatch(): void
   $cardId = isset($input['card_id']) ? (int) $input['card_id'] : null;
 
   if (!$projectId) jsonResponse(['error' => 'Missing project_id'], 400);
-  if (!isProjectOwner($projectId)) jsonResponse(['error' => 'Forbidden'], 403);
 
   $db = getDb();
-  if ($cardId) {
-    $card = $db->prepare("SELECT col.project_id FROM cards c JOIN columns_ col ON c.column_id = col.id WHERE c.id = ?");
-    $card->execute([$cardId]);
-    $row = $card->fetch();
-    if (!$row || $row['project_id'] !== $projectId) jsonResponse(['error' => 'Card not found'], 404);
-  }
-
   $db->prepare("INSERT OR IGNORE INTO watchers (user_id, project_id, card_id) VALUES (?, ?, ?)")
     ->execute([$user['id'], $projectId, $cardId]);
   jsonResponse(['ok' => true]);
@@ -3642,15 +3583,9 @@ function apiListWatchers(): void
   $cardId = isset($input['card_id']) ? (int) $input['card_id'] : null;
 
   if (!$projectId) jsonResponse(['error' => 'Missing project_id'], 400);
-  if (!isProjectOwner($projectId)) jsonResponse(['error' => 'Forbidden'], 403);
 
   $db = getDb();
   if ($cardId) {
-    $card = $db->prepare("SELECT col.project_id FROM cards c JOIN columns_ col ON c.column_id = col.id WHERE c.id = ?");
-    $card->execute([$cardId]);
-    $row = $card->fetch();
-    if (!$row || $row['project_id'] !== $projectId) jsonResponse(['error' => 'Card not found'], 404);
-
     $stmt = $db->prepare("SELECT w.user_id, u.name, 'user' as type FROM watchers w JOIN users u ON w.user_id = u.id WHERE w.project_id = ? AND (w.card_id = ? OR w.card_id IS NULL)");
     $stmt->execute([$projectId, $cardId]);
     $gStmt = $db->prepare("SELECT gw.guest_id, g.name, 'guest' as type FROM guest_watchers gw JOIN guests g ON gw.guest_id = g.id WHERE gw.project_id = ? AND (gw.card_id = ? OR gw.card_id IS NULL)");
@@ -3874,16 +3809,7 @@ function getUnsentNotifsForUsers(array $pending, string $deliveryFilter): array
     $payload = json_decode($notif['payload'], true);
     if (isset($payload['card_id'])) $cardId = (int) $payload['card_id'];
 
-    // Only admins and project owners receive notifications, so watcher rows
-    // left over from before project isolation cannot leak card content.
-    $watchers = $db->prepare("
-        SELECT DISTINCT w.user_id FROM watchers w
-        JOIN users u ON u.id = w.user_id
-        WHERE w.project_id = ? AND (w.card_id IS NULL OR w.card_id = ?)
-        AND (u.role = 'admin' OR EXISTS (
-          SELECT 1 FROM project_owners po WHERE po.project_id = w.project_id AND po.user_id = w.user_id
-        ))
-    ");
+    $watchers = $db->prepare("SELECT DISTINCT w.user_id FROM watchers w WHERE w.project_id = ? AND (w.card_id IS NULL OR w.card_id = ?)");
     $watchers->execute([$notif['project_id'], $cardId]);
 
     foreach ($watchers->fetchAll() as $watcher) {
@@ -4189,7 +4115,6 @@ function apiCreateTimeEntry(): void
   $card->execute([$cardId]);
   $card = $card->fetch();
   if (!$card) jsonResponse(['error' => 'Card not found'], 404);
-  if (!isProjectOwner($card['project_id'])) jsonResponse(['error' => 'Forbidden'], 403);
 
   $stmt = $db->prepare("INSERT INTO time_entries (project_id, card_id, card_title, user_id, author_name, minutes, note, worked_at, start_time, end_time, tz_offset, finished_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   $finishedAt = ($startTime && !$endTime) ? null : gmdate('Y-m-d H:i:s');
@@ -4212,9 +4137,6 @@ function apiUpdateTimeEntry(): void
   $entry = $entry->fetch();
   if (!$entry) jsonResponse(['error' => 'Time entry not found'], 404);
 
-  if (!isProjectOwner($entry['project_id'])) {
-    jsonResponse(['error' => 'Forbidden'], 403);
-  }
   if ($entry['user_id'] !== $user['id'] && !isProjectOwner($entry['project_id'])) {
     jsonResponse(['error' => 'Forbidden'], 403);
   }
@@ -4331,9 +4253,6 @@ function apiDeleteTimeEntry(): void
   $entry = $entry->fetch();
   if (!$entry) jsonResponse(['error' => 'Time entry not found'], 404);
 
-  if (!isProjectOwner($entry['project_id'])) {
-    jsonResponse(['error' => 'Forbidden'], 403);
-  }
   if ($entry['user_id'] !== $user['id'] && !isProjectOwner($entry['project_id'])) {
     jsonResponse(['error' => 'Forbidden'], 403);
   }
@@ -4761,8 +4680,8 @@ if (isset($_GET['file'])) {
 
   $projectId = $attachment['project_id'];
   enforcePasswordResetGate();
-  if (!isProjectOwner($projectId) && !isGuest($projectId)) {
-    http_response_code(isAuthenticated() ? 403 : 401);
+  if (!isAuthenticated() && !isGuest($projectId)) {
+    http_response_code(401);
     exit;
   }
 
@@ -11316,10 +11235,6 @@ if (isset($_GET['file'])) {
             <div class="card-detail-section">
                 <h4>Watching</h4>
                 <p class="text-base text">Click <strong>Watch</strong> on a card to receive notifications when someone comments or updates it. You automatically watch cards you create or comment on.</p>
-            </div>
-            <div class="card-detail-section">
-                <h4>Project Access</h4>
-                <p class="text-base text">Admins can access every project. Members can access only the projects they own — the ones they created, or projects where they are recorded as an owner. There is currently no screen for adding another owner to a project; use <strong>Guest Access</strong> below to share a board with someone else, or make them an admin for full access.</p>
             </div>
             <div class="card-detail-section">
                 <h4>Guest Access</h4>

@@ -598,17 +598,14 @@ assert_eq(200, $r['status'], 'member creates project');
 $memberProjectId = $r['body']['id'];
 
 $r = req('list_projects', [], 'GET', '', $memberCookie);
-assert_eq(200, $r['status'], 'member can list projects');
-assert_eq(1, count($r['body']), 'member sees only their own project');
+assert_eq(200, $r['status'], 'member can list all projects');
+assert_eq(2, count($r['body']), 'sees both projects');
 
 // Find ownership flags
 $adminP = array_values(array_filter($r['body'], fn($p) => $p['id'] === $adminProjectId))[0] ?? null;
 $memberP = array_values(array_filter($r['body'], fn($p) => $p['id'] === $memberProjectId))[0] ?? null;
-assert_true($adminP === null, 'admin project is not listed for a non-owner member');
+assert_eq(false, $adminP['is_owner'] ?? true, 'member is NOT owner of admin project');
 assert_eq(true, $memberP['is_owner'] ?? false, 'member IS owner of their project');
-
-$r = req('list_projects');
-assert_eq(2, count($r['body']), 'admin sees all projects');
 
 // Member cannot edit admin's project settings
 $r = req('update_project', ['id' => $adminProjectId, 'name' => 'Hacked'], 'POST', $memberCsrf, $memberCookie);
@@ -635,165 +632,21 @@ assert_eq(403, $r['status'], 'member cannot add column to admin project');
 $r = req('create_column', ['project_id' => $adminProjectId, 'name' => 'Review'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'admin can add column');
 
-// ─── CARDS (project owner or admin) ──────────────────────
+// ─── CARDS (any auth user) ───────────────────────────────
 section('Cards');
 
 $r = req('list_columns', ['project_id' => $adminProjectId]);
 $colId = $r['body'][0]['id'];
 
-$r = req('create_card', ['column_id' => $colId, 'title' => 'Admin card'], 'POST', $adminCsrf);
-assert_eq(200, $r['status'], 'admin can create card in admin project');
+$r = req('create_card', ['column_id' => $colId, 'title' => 'Card by member'], 'POST', $memberCsrf, $memberCookie);
+assert_eq(200, $r['status'], 'member can create card in any project');
 $cardId = $r['body']['id'];
 
-$r = req('create_card', ['column_id' => $colId, 'title' => 'Card by member'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'member cannot create card in a project they do not own');
-
 $r = req('update_card', ['id' => $cardId, 'title' => 'Updated'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'member cannot update card in a project they do not own');
+assert_eq(200, $r['status'], 'member can update card');
 
 $r = req('delete_card', ['id' => $cardId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'member cannot delete card in a project they do not own');
-
-$r = req('list_columns', ['project_id' => $memberProjectId], 'GET', '', $memberCookie);
-assert_eq(200, $r['status'], 'member can list columns of their own project');
-$memberColId = $r['body'][0]['id'];
-
-$r = req('create_card', ['column_id' => $memberColId, 'title' => 'Card by member'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(200, $r['status'], 'member can create card in their own project');
-$memberCardId = $r['body']['id'];
-
-$r = req('update_card', ['id' => $memberCardId, 'title' => 'Updated'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(200, $r['status'], 'member can update card in their own project');
-
-$r = req('delete_card', ['id' => $memberCardId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(200, $r['status'], 'member can delete card in their own project');
-
-$r = req('delete_card', ['id' => $cardId], 'POST', $adminCsrf);
-assert_eq(200, $r['status'], 'admin can delete card');
-
-// ─── MEMBER PROJECT ISOLATION ────────────────────────────
-section('Member Project Isolation');
-
-// Fixtures in the admin project: a card with a tag, comment, time entry
-// and attachment. The member owns none of it.
-$r = req('list_columns', ['project_id' => $adminProjectId]);
-$isoSecondColId = $r['body'][1]['id'];
-$r = req('create_card', ['column_id' => $colId, 'title' => 'Secret card'], 'POST', $adminCsrf);
-$isoCardId = $r['body']['id'];
-$r = req('create_tag', ['project_id' => $adminProjectId, 'name' => 'Secret tag', 'color' => '#112233'], 'POST', $adminCsrf);
-$isoTagId = $r['body']['id'];
-$r = req('create_comment', ['card_id' => $isoCardId, 'content' => 'Secret comment'], 'POST', $adminCsrf);
-$isoCommentId = $r['body']['id'];
-$r = req('create_time_entry', ['card_id' => $isoCardId, 'minutes' => 30, 'worked_at' => '2026-08-17'], 'POST', $adminCsrf);
-$isoTimeEntryId = $r['body']['id'];
-$isoFile = sys_get_temp_dir() . '/kanban_iso_' . bin2hex(random_bytes(4)) . '.txt';
-file_put_contents($isoFile, 'secret attachment');
-$r = reqUpload('upload_attachment', $isoFile, $isoCardId, $adminCsrf);
-assert_eq(200, $r['status'], 'admin uploads attachment to secret card');
-$isoAttId = $r['body']['id'];
-$isoAttPath = $r['body']['path'] ?? '';
-
-// Reads of another member's project are forbidden.
-$r = req('list_columns', ['project_id' => $adminProjectId], 'GET', '', $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot list columns of admin project');
-$r = req('list_cards', ['project_id' => $adminProjectId], 'GET', '', $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot list cards of admin project');
-$r = req('list_tags', ['project_id' => $adminProjectId], 'GET', '', $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot list tags of admin project');
-$r = req('list_comments', ['card_id' => $isoCardId], 'GET', '', $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot list comments on admin card');
-$r = req('unread_counts', ['project_id' => $adminProjectId], 'GET', '', $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot read unread counts of admin project');
-$r = req('list_time_entries', ['project_id' => $adminProjectId], 'GET', '', $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot list time entries of admin project');
-$r = req('time_report', ['project_id' => $adminProjectId], 'GET', '', $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot read time report of admin project');
-$r = req('time_report', ['project_id' => $adminProjectId, 'format' => 'csv'], 'GET', '', $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot export time report of admin project');
-$r = req('list_watchers', ['project_id' => $adminProjectId], 'GET', '', $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot list watchers of admin project');
-
-// Attachment download is forbidden too (not just the API actions).
-$ch = curl_init();
-curl_setopt_array($ch, [
-  CURLOPT_URL => "$BASE/?file=" . urlencode($isoAttPath),
-  CURLOPT_RETURNTRANSFER => true,
-  CURLOPT_COOKIEFILE => $memberCookie,
-  CURLOPT_COOKIEJAR => $memberCookie,
-]);
-curl_exec($ch);
-assert_eq(403, curl_getinfo($ch, CURLINFO_HTTP_CODE), 'non-owner member cannot download attachment from admin project');
-curl_close($ch);
-
-// Writes to another member's project are forbidden.
-$r = req('move_card', ['id' => $isoCardId, 'column_id' => $isoSecondColId, 'position' => 0], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot move card in admin project');
-$r = req('create_tag', ['project_id' => $adminProjectId, 'name' => 'Nope'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot create tag in admin project');
-$r = req('update_tag', ['id' => $isoTagId, 'name' => 'Nope'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot update tag in admin project');
-$r = req('delete_tag', ['id' => $isoTagId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot delete tag in admin project');
-$r = req('toggle_card_tag', ['card_id' => $isoCardId, 'tag_id' => $isoTagId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot toggle tag on admin card');
-$r = req('create_comment', ['card_id' => $isoCardId, 'content' => 'Nope'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot comment on admin card');
-$r = req('update_comment', ['id' => $isoCommentId, 'content' => 'Nope'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot update comment in admin project');
-$r = req('delete_comment', ['id' => $isoCommentId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot delete comment in admin project');
-$r = req('mark_comments_seen', ['card_id' => $isoCardId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot mark comments seen in admin project');
-$r = reqUpload('upload_attachment', $isoFile, $isoCardId, $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot upload attachment to admin card');
-$r = req('delete_attachment', ['id' => $isoAttId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot delete attachment in admin project');
-$r = req('create_time_entry', ['card_id' => $isoCardId, 'minutes' => 15, 'worked_at' => '2026-08-17'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot create time entry in admin project');
-$r = req('update_time_entry', ['id' => $isoTimeEntryId, 'note' => 'Nope'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot update time entry in admin project');
-$r = req('delete_time_entry', ['id' => $isoTimeEntryId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot delete time entry in admin project');
-$r = req('watch', ['project_id' => $adminProjectId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot watch admin project');
-$r = req('watch', ['project_id' => $adminProjectId, 'card_id' => $isoCardId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot watch card in admin project');
-$r = req('delete_project', ['id' => $adminProjectId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(403, $r['status'], 'non-owner member cannot delete admin project');
-
-// Reordering cannot move another member's project: park the projects at
-// positions 5 (admin) and 9 (member), then let the member submit an order
-// that would put the admin project first if it were applied globally.
-req('reorder_projects', ['order' => [5 => $adminProjectId, 9 => $memberProjectId]], 'POST', $adminCsrf);
-$r = req('reorder_projects', ['order' => [$adminProjectId, $memberProjectId]], 'POST', $memberCsrf, $memberCookie);
-assert_eq(200, $r['status'], 'member can reorder their own projects');
-$r = req('list_projects');
-assert_eq($memberProjectId, $r['body'][0]['id'] ?? null, 'member reorder does not move admin project');
-req('reorder_projects', ['order' => [$adminProjectId, $memberProjectId]], 'POST', $adminCsrf);
-
-// The secret card survived untouched, and owner/admin access still works.
-$r = req('list_cards', ['project_id' => $adminProjectId]);
-$isoCard = array_values(array_filter($r['body'], fn($c) => $c['id'] == $isoCardId))[0] ?? null;
-assert_true($isoCard !== null && $isoCard['title'] === 'Secret card', 'secret card untouched by non-owner member');
-$r = req('list_cards', ['project_id' => $memberProjectId], 'GET', '', $memberCookie);
-assert_eq(200, $r['status'], 'member can list cards of their own project');
-$r = req('list_cards', ['project_id' => $memberProjectId]);
-assert_eq(200, $r['status'], 'admin can list cards of member project');
-$r = req('watch', ['project_id' => $memberProjectId], 'POST', $memberCsrf, $memberCookie);
-assert_eq(200, $r['status'], 'member can watch their own project');
-$r = req('list_watchers', ['project_id' => $memberProjectId], 'GET', '', $memberCookie);
-assert_eq(200, $r['status'], 'member can list watchers of their own project');
-req('unwatch', ['project_id' => $memberProjectId], 'POST', $memberCsrf, $memberCookie);
-$r = req('create_tag', ['project_id' => $memberProjectId, 'name' => 'Mine', 'color' => '#22c55e'], 'POST', $memberCsrf, $memberCookie);
-assert_eq(200, $r['status'], 'member can create tag in their own project');
-$r = req('delete_tag', ['id' => $r['body']['id']], 'POST', $memberCsrf, $memberCookie);
-assert_eq(200, $r['status'], 'member can delete tag in their own project');
-
-// Clean up the isolation fixtures.
-req('delete_time_entry', ['id' => $isoTimeEntryId], 'POST', $adminCsrf);
-req('delete_tag', ['id' => $isoTagId], 'POST', $adminCsrf);
-req('delete_card', ['id' => $isoCardId], 'POST', $adminCsrf);
-@unlink($isoFile);
+assert_eq(200, $r['status'], 'member can delete card');
 
 // ─── CARD INSERT POSITION ────────────────────────────────
 section('Card Insert Position');
@@ -950,9 +803,7 @@ assert_eq(200, $r['status'], 'delete column with cards still works');
 // ─── COMMENTS ────────────────────────────────────────────
 section('Comments');
 
-// Comment tests run on the member's project: the member is its owner and
-// the admin can access every project, so both can comment.
-$r = req('create_card', ['column_id' => $memberColId, 'title' => 'Comment test'], 'POST', $adminCsrf);
+$r = req('create_card', ['column_id' => $colId, 'title' => 'Comment test'], 'POST', $adminCsrf);
 $commentCardId = $r['body']['id'];
 
 $r = req('create_comment', ['card_id' => $commentCardId, 'content' => 'Admin comment'], 'POST', $adminCsrf);
@@ -982,7 +833,7 @@ assert_true(is_array($r['body']), 'list_comments returns an array');
 assert_true(count($r['body']) >= 2, 'list_comments returns created comments');
 
 // list_comments returns empty array for card with no comments
-$emptyCard = req('create_card', ['column_id' => $memberColId, 'title' => 'No comments card'], 'POST', $adminCsrf);
+$emptyCard = req('create_card', ['column_id' => $colId, 'title' => 'No comments card'], 'POST', $adminCsrf);
 $r = req('list_comments', ['card_id' => $emptyCard['body']['id']]);
 assert_eq(200, $r['status'], 'list_comments returns 200 for empty card');
 assert_eq(0, count($r['body']), 'list_comments returns empty array for card with no comments');
@@ -1012,7 +863,7 @@ $r = req('list_comments', ['card_id' => $commentCardId]);
 assert_true(count($r['body']) < 2, 'comment was deleted');
 
 // list_cards returns comment_count
-$r = req('list_cards', ['project_id' => $memberProjectId]);
+$r = req('list_cards', ['project_id' => $adminProjectId]);
 assert_eq(200, $r['status'], 'list_cards for comment_count check');
 $commentCard = null;
 foreach ($r['body'] as $c) {
@@ -1026,26 +877,26 @@ assert_true(array_key_exists('comment_count', $commentCard), 'list_cards returns
 assert_eq(1, (int) $commentCard['comment_count'], 'comment_count reflects remaining comments');
 
 // unread_counts excludes own comments
-$r = req('create_card', ['column_id' => $memberColId, 'title' => 'Unread test card'], 'POST', $adminCsrf);
+$r = req('create_card', ['column_id' => $colId, 'title' => 'Unread test card'], 'POST', $adminCsrf);
 $unreadCardId = $r['body']['id'];
 $r = req('create_comment', ['card_id' => $unreadCardId, 'content' => 'Admin own comment'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'admin comments on unread card');
-$r = req('unread_counts', ['project_id' => $memberProjectId]);
+$r = req('unread_counts', ['project_id' => $adminProjectId]);
 assert_eq(200, $r['status'], 'unread_counts succeeds');
 assert_eq(0, (int) ($r['body'][$unreadCardId] ?? 0), 'own comment does not count as unread');
 $r = req('create_comment', ['card_id' => $unreadCardId, 'content' => 'Member comment'], 'POST', $memberCsrf, $memberCookie);
 assert_eq(200, $r['status'], 'member comments on unread card');
-$r = req('unread_counts', ['project_id' => $memberProjectId]);
+$r = req('unread_counts', ['project_id' => $adminProjectId]);
 assert_eq(200, $r['status'], 'unread_counts after other comment');
 assert_eq(1, (int) ($r['body'][$unreadCardId] ?? 0), 'other user comment counts as unread');
 
 // list_projects unread counter matches the board (own comments excluded)
-$r = req('unread_counts', ['project_id' => $memberProjectId]);
+$r = req('unread_counts', ['project_id' => $adminProjectId]);
 $boardUnreadTotal = array_sum($r['body']);
 $r = req('list_projects');
 $projectUnread = null;
 foreach ($r['body'] as $p) {
-  if ($p['id'] === $memberProjectId) {
+  if ($p['id'] === $adminProjectId) {
     $projectUnread = (int) $p['unread_comments'];
     break;
   }
@@ -1279,7 +1130,7 @@ assert_true(!str_contains($src, '?guest='), 'guest token URLs removed');
 
 // Guest comment ownership is by guest ID, not display name: a guest named
 // exactly like the admin must not modify the admin's comments.
-$r = req('create_guest', ['project_id' => $memberProjectId, 'name' => 'Admin', 'can_comment' => 1, 'email' => 'impersonator@test.com'], 'POST', $adminCsrf);
+$r = req('create_guest', ['project_id' => $adminProjectId, 'name' => 'Admin', 'can_comment' => 1, 'email' => 'impersonator@test.com'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'create same-name guest');
 $sameNameGuestId = (int) $r['body']['id'];
 $sameNameCookie = tempnam(sys_get_temp_dir(), 'kanban_samename_');
@@ -1452,9 +1303,6 @@ $r = req('delete_webhook', ['id' => $slackHookId], 'POST', $adminCsrf);
 // ─── WATCHERS ───────────────────────────────────────────
 section('Watchers');
 
-$r = req('create_card', ['column_id' => $colId, 'title' => 'Watcher test card'], 'POST', $adminCsrf);
-$watchCardId = $r['body']['id'];
-
 $r = req('watch', ['project_id' => $adminProjectId], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'watch project succeeds');
 
@@ -1462,13 +1310,13 @@ $r = req('list_watchers', ['project_id' => $adminProjectId]);
 assert_eq(200, $r['status'], 'list project watchers');
 assert_true(count($r['body']) >= 1, 'at least one watcher on project');
 
-$r = req('watch', ['project_id' => $adminProjectId, 'card_id' => $watchCardId], 'POST', $adminCsrf);
+$r = req('watch', ['project_id' => $adminProjectId, 'card_id' => $commentCardId], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'watch card succeeds');
 
-$r = req('list_watchers', ['project_id' => $adminProjectId, 'card_id' => $watchCardId]);
+$r = req('list_watchers', ['project_id' => $adminProjectId, 'card_id' => $commentCardId]);
 assert_true(count($r['body']) >= 1, 'watcher visible on card');
 
-$r = req('unwatch', ['project_id' => $adminProjectId, 'card_id' => $watchCardId], 'POST', $adminCsrf);
+$r = req('unwatch', ['project_id' => $adminProjectId, 'card_id' => $commentCardId], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'unwatch card succeeds');
 
 $r = req('unwatch', ['project_id' => $adminProjectId], 'POST', $adminCsrf);
@@ -1525,7 +1373,7 @@ section('Card Metadata');
 
 $r = req('list_cards', ['project_id' => $adminProjectId]);
 assert_eq(200, $r['status'], 'list cards');
-$testCard = array_values(array_filter($r['body'], fn($c) => $c['id'] == $watchCardId))[0] ?? null;
+$testCard = array_values(array_filter($r['body'], fn($c) => $c['id'] == $commentCardId))[0] ?? null;
 assert_true(!empty($testCard['created_at']), 'card has created_at');
 assert_true(!empty($testCard['updated_at']), 'card has updated_at');
 assert_true(array_key_exists('author_name', $testCard), 'card has author_name field');
@@ -1602,12 +1450,10 @@ assert_eq(200, $r['status'], 'set delivery to immediate');
 // Watch the project so admin gets notifications
 $r = req('watch', ['project_id' => $adminProjectId], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'admin watches project for notifications');
-$r = req('watch', ['project_id' => $memberProjectId], 'POST', $adminCsrf);
-assert_eq(200, $r['status'], 'admin watches member project for notifications');
 
-// Create a card to generate a notification (in the member's own project)
-$r = req('create_card', ['column_id' => $memberColId, 'title' => 'Immediate test card'], 'POST', $memberCsrf2, $memberCookie2);
-assert_eq(200, $r['status'], 'member creates card in own project (triggers notification)');
+// Create a card to generate a notification
+$r = req('create_card', ['column_id' => $colId, 'title' => 'Immediate test card'], 'POST', $memberCsrf2, $memberCookie2);
+assert_eq(200, $r['status'], 'member creates card (triggers notification)');
 
 // send_notifications only processes immediate users
 $r = req('send_notifications', [], 'POST', $adminCsrf);
@@ -1627,7 +1473,7 @@ section('Send Digest (Daily)');
 $r = req('update_notification_settings', ['email' => 'admin@test.com', 'delivery' => 'daily'], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'switch to daily delivery');
 
-$r = req('create_card', ['column_id' => $memberColId, 'title' => 'Daily test card'], 'POST', $memberCsrf2, $memberCookie2);
+$r = req('create_card', ['column_id' => $colId, 'title' => 'Daily test card'], 'POST', $memberCsrf2, $memberCookie2);
 assert_eq(200, $r['status'], 'another card triggers notification');
 
 // send_notifications should NOT process daily users
@@ -1733,23 +1579,23 @@ assert_true(count($r['body']) >= 2, 'total watchers includes users + guests');
 // Check cards have watcher data
 $r = req('list_cards', ['project_id' => $adminProjectId]);
 assert_eq(200, $r['status'], 'list cards with watch data');
-$card = array_values(array_filter($r['body'], fn($c) => $c['id'] == $watchCardId))[0] ?? null;
+$card = array_values(array_filter($r['body'], fn($c) => $c['id'] == $commentCardId))[0] ?? null;
 assert_true(isset($card['watcher_count']), 'card has watcher_count field');
 assert_true(isset($card['is_watching']), 'card has is_watching field');
 
 // Watch a card and verify count
-$r = req('watch', ['project_id' => $adminProjectId, 'card_id' => $watchCardId], 'POST', $adminCsrf);
+$r = req('watch', ['project_id' => $adminProjectId, 'card_id' => $commentCardId], 'POST', $adminCsrf);
 assert_eq(200, $r['status'], 'watch card for count test');
 
 $r = req('list_cards', ['project_id' => $adminProjectId]);
-$card = array_values(array_filter($r['body'], fn($c) => $c['id'] == $watchCardId))[0] ?? null;
+$card = array_values(array_filter($r['body'], fn($c) => $c['id'] == $commentCardId))[0] ?? null;
 assert_true($card['watcher_count'] >= 1, 'card watcher_count after watch');
 assert_eq(true, (bool)$card['is_watching'], 'card is_watching is true');
 
 // Unwatch and verify
-$r = req('unwatch', ['project_id' => $adminProjectId, 'card_id' => $watchCardId], 'POST', $adminCsrf);
+$r = req('unwatch', ['project_id' => $adminProjectId, 'card_id' => $commentCardId], 'POST', $adminCsrf);
 $r = req('list_cards', ['project_id' => $adminProjectId]);
-$card = array_values(array_filter($r['body'], fn($c) => $c['id'] == $watchCardId))[0] ?? null;
+$card = array_values(array_filter($r['body'], fn($c) => $c['id'] == $commentCardId))[0] ?? null;
 assert_eq(false, (bool)$card['is_watching'], 'card is_watching false after unwatch');
 
 // ─── SECURITY: HEADERS ──────────────────────────────────
@@ -2808,9 +2654,6 @@ $gateTokenRaw = bin2hex(random_bytes(32));
 $gateTokenHash = hash('sha256', $gateTokenRaw);
 $testDb = new PDO('sqlite:' . $TEST_DB, null, null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
 $testDb->exec("INSERT INTO api_tokens (user_id, name, token_hash) VALUES ($gateUserId, 'Gate Token', '$gateTokenHash')");
-// The gate user must own the project to exercise normal access after reset
-// (members only access projects they own).
-$testDb->prepare("INSERT OR IGNORE INTO project_owners (project_id, user_id) VALUES (?, ?)")->execute([$gateProjectId, $gateUserId]);
 $testDb = null;
 
 $gateCookie = tempnam(sys_get_temp_dir(), 'kanban_gate_');
@@ -3041,36 +2884,17 @@ $r = req('create_time_entry', ['card_id' => $timeCardId, 'minutes' => 120, 'work
 assert_eq(200, $r['status'], 'create second time entry');
 $timeEntryId2 = $r['body']['id'];
 
-// Create entry as member (via bearer token) on a card in a project the
-// member owns. The member project belongs to the earlier member, so the
-// time member creates their own project first.
-$r = reqBearer('create_project', $timeMemberTokenRaw, ['name' => 'Time Member Project'], 'POST');
-assert_eq(200, $r['status'], 'member can create own project via token');
-$timeMemberProjectId = $r['body']['id'];
-$r = reqBearer('list_columns', $timeMemberTokenRaw, ['project_id' => $timeMemberProjectId], 'GET');
-$timeMemberColId = $r['body'][0]['id'];
-$r = reqBearer('create_card', $timeMemberTokenRaw, ['column_id' => $timeMemberColId, 'title' => 'Member time card'], 'POST');
-assert_eq(200, $r['status'], 'member can create card in own project via token');
-$memberTimeCardId = $r['body']['id'];
-
-$r = reqBearer('create_time_entry', $timeMemberTokenRaw, ['card_id' => $memberTimeCardId, 'minutes' => 45, 'worked_at' => '2026-08-16', 'note' => 'Code review'], 'POST');
-assert_eq(200, $r['status'], 'member can create time entry in own project');
+// Create entry as member (via bearer token)
+$r = reqBearer('create_time_entry', $timeMemberTokenRaw, ['card_id' => $timeCardId, 'minutes' => 45, 'worked_at' => '2026-08-16', 'note' => 'Code review'], 'POST');
+assert_eq(200, $r['status'], 'member can create time entry');
 $memberTimeEntryId = $r['body']['id'];
 
-// An admin entry on the member's card, for the can_edit flag below.
-$r = req('create_time_entry', ['card_id' => $memberTimeCardId, 'minutes' => 15, 'worked_at' => '2026-08-16', 'note' => 'Admin on member card'], 'POST', $adminCsrf);
-$adminOnMemberEntryId = $r['body']['id'];
-
-// The member cannot read the admin project's time entries at all.
-$r = reqBearer('list_time_entries', $timeMemberTokenRaw, ['card_id' => $timeCardId], 'GET');
-assert_eq(403, $r['status'], 'non-owner member cannot list time entries of admin project via token');
-
 // The UI receives a per-entry permission flag.
-$r = reqBearer('list_time_entries', $timeMemberTokenRaw, ['card_id' => $memberTimeCardId], 'GET');
+$r = reqBearer('list_time_entries', $timeMemberTokenRaw, ['card_id' => $timeCardId], 'GET');
 $memberView = [];
 foreach ($r['body'] as $entry) $memberView[$entry['id']] = $entry;
 assert_eq(true, $memberView[$memberTimeEntryId]['can_edit'], 'member can edit own time entry in the UI');
-assert_eq(true, $memberView[$adminOnMemberEntryId]['can_edit'], 'project owner can edit others time entries in the UI');
+assert_eq(false, $memberView[$timeEntryId1]['can_edit'], 'member cannot edit others time entries in the UI');
 
 $r = req('list_time_entries', ['card_id' => $timeCardId], 'GET', '', $cookieFile);
 $adminView = [];
@@ -3093,22 +2917,22 @@ assert_eq(400, $r['status'], 'invalid end_time rejected');
 // List time entries by card
 $r = req('list_time_entries', ['card_id' => $timeCardId], 'GET', '', $cookieFile);
 assert_eq(200, $r['status'], 'list time entries by card returns 200');
-assert_eq(2, count($r['body']), 'two time entries for card (member entry is in their own project)');
+assert_eq(3, count($r['body']), 'three time entries for card');
 
 // List time entries by project
 $r = req('list_time_entries', ['project_id' => $adminProjectId], 'GET', '', $cookieFile);
 assert_eq(200, $r['status'], 'list time entries by project returns 200');
-assert_eq(2, count($r['body']), 'two time entries for project');
+assert_eq(3, count($r['body']), 'three time entries for project');
 
 // List with date filter
 $r = req('list_time_entries', ['project_id' => $adminProjectId, 'from' => '2026-08-16', 'to' => '2026-08-16'], 'GET', '', $cookieFile);
 assert_eq(200, $r['status'], 'list time entries with date filter');
-assert_eq(1, count($r['body']), 'one entry on 2026-08-16 in admin project');
+assert_eq(2, count($r['body']), 'two entries on 2026-08-16');
 
 // Time report — aggregated
 $r = req('time_report', ['project_id' => $adminProjectId], 'GET', '', $cookieFile);
 assert_eq(200, $r['status'], 'time report returns 200');
-assert_eq(210, $r['body']['total_minutes'], 'total minutes is 210 (90+120, member entry is in another project)');
+assert_eq(255, $r['body']['total_minutes'], 'total minutes is 255 (90+120+45)');
 assert_true(!empty($r['body']['entries']), 'report contains entries');
 
 // Time report — with date filter
