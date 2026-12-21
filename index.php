@@ -9,10 +9,29 @@
  * Dev server: php -S localhost:8080 index.php
  */
 
+// Sensitive files are matched by basename so subdirectory installs
+// (e.g. /tasssks/tests.php, /tasssks/.env.local) are covered too, not
+// just installs at the web root.
+function isSensitiveRequestPath(string $path): bool
+{
+  $path = strtolower(rawurldecode($path));
+  $base = basename($path);
+  return preg_match('/\.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$/', $base)
+    || str_starts_with($base, 'tasssks.sqlite')
+    || preg_match('/\.(env|git|htaccess|htpasswd|bak|orig|swp|log|pid)$/', $base)
+    || preg_match('/^\.env($|[.\-_])/', $base)
+    || preg_match('/^\.server(\.|$)/', $base)
+    || str_ends_with($base, '~')
+    || in_array($base, ['tests.php', 'setup-token.txt', '.server.log', '.server.pid', '.htaccess', '.htpasswd'], true)
+    || str_contains($path, '/.git/')
+    || str_contains($path, '/uploads/')
+    || str_ends_with($path, '/uploads');
+}
+
 // When used as PHP built-in server router, serve allowed static files directly
 if (php_sapi_name() === 'cli-server') {
   $uri = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
-  if ($uri === '/tests.php' || str_starts_with($uri, '/uploads/') || preg_match('#(^|/)setup-token\.txt$#i', $uri)) {
+  if (isSensitiveRequestPath($uri)) {
     http_response_code(403);
     return true;
   }
@@ -26,16 +45,6 @@ if (php_sapi_name() === 'cli-server') {
     }
   }
   if ($uri !== '/' && $uri !== '' && file_exists(__DIR__ . $uri)) {
-    if (
-      preg_match('/\.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$/i', $uri)
-      || preg_match('/\.(env|git|htaccess|htpasswd|bak|log|pid)$/i', $uri)
-      || preg_match('#(^|/)\.server(\.|$)#i', $uri)
-      || str_contains($uri, '/.git')
-      || preg_match('#(^|/)setup-token\.txt$#i', $uri)
-    ) {
-      http_response_code(403);
-      return true;
-    }
     return false;
   }
 }
@@ -81,16 +90,67 @@ define('GITHUB_RAW_URL', 'https://raw.githubusercontent.com/Abtz-Labs/tasssks/ma
 // DATABASE SETUP
 // ============================================================================
 
+// Drop deny-all files into a data directory so a web server that maps it
+// into the document root does not serve its contents directly. This is
+// defense in depth only: Nginx ignores .htaccess, and Apache ignores it
+// without AllowOverride, so the DB/uploads still belong outside the web
+// root (see README). Never write into the app directory or an ancestor of
+// it — a deny-all .htaccess (or an index.html shadowing index.php) there
+// would break the app itself, and the default DB location is __DIR__.
+function writeProtectiveFiles(string $dir): void
+{
+  if (!is_dir($dir)) return;
+  $realDir = realpath($dir);
+  $appDir = realpath(__DIR__);
+  if ($realDir === false || $appDir === false) return;
+  if ($realDir === $appDir || str_starts_with($appDir, $realDir . DIRECTORY_SEPARATOR)) return;
+
+  $htaccess = $dir . '/.htaccess';
+  if (!file_exists($htaccess)) {
+    $fh = @fopen($htaccess, 'x');
+    if ($fh) {
+      fwrite($fh, "# Tasssks data directory: deny direct web access (files are served via index.php).\n"
+        . "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n"
+        . "<IfModule !mod_authz_core.c>\n    Order deny,allow\n    Deny from all\n</IfModule>\n");
+      fclose($fh);
+    }
+  }
+  $index = $dir . '/index.html';
+  if (!file_exists($index)) {
+    $fh = @fopen($index, 'x');
+    if ($fh) fclose($fh);
+  }
+}
+
 function getDb(): PDO
 {
   static $db = null;
   if ($db === null) {
+    // The DB holds plaintext secrets (SMTP password, cron token, webhook
+    // bot tokens), so keep it owner-only. Pre-create it 0600 so SQLite
+    // also creates the WAL/SHM sidecars with those permissions.
+    if (!file_exists(DB_FILE) && is_writable(dirname(DB_FILE))) {
+      $fh = @fopen(DB_FILE, 'x');
+      if ($fh) {
+        fclose($fh);
+        @chmod(DB_FILE, 0600);
+      }
+    }
     $db = new PDO('sqlite:' . DB_FILE, null, null, [
       PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
       PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
     ]);
     $db->exec('PRAGMA journal_mode=WAL');
     $db->exec('PRAGMA foreign_keys=ON');
+    // Tighten a pre-existing DB (and sidecars) left at the 0644 default.
+    foreach ([DB_FILE, DB_FILE . '-wal', DB_FILE . '-shm', DB_FILE . '-journal'] as $file) {
+      if (file_exists($file) && (fileperms($file) & 0777) !== 0600) {
+        @chmod($file, 0600);
+      }
+    }
+    // No-op when the DB lives in the app directory (the default); protects
+    // a separate DB directory that is still inside the web root.
+    writeProtectiveFiles(dirname(DB_FILE));
   }
   return $db;
 }
@@ -98,6 +158,10 @@ function getDb(): PDO
 function initDatabase(): void
 {
   $db = getDb();
+  if (!is_dir(UPLOAD_DIR)) {
+    @mkdir(UPLOAD_DIR, 0755, true);
+  }
+  writeProtectiveFiles(UPLOAD_DIR);
   $db->exec("
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -478,16 +542,8 @@ function migrateDatabase(PDO $db): void
 
 // Block direct access to sensitive files
 $requestUri = $_SERVER['REQUEST_URI'] ?? '';
-$requestPath = strtolower(parse_url($requestUri, PHP_URL_PATH));
-if (
-  preg_match('/\.(sqlite|sqlite3|db|sql)(-wal|-shm|-journal)?$/i', $requestPath)
-  || preg_match('/\.(env|git|htaccess|htpasswd|bak|log|pid)$/i', $requestPath)
-  || preg_match('#(^|/)\.server(\.|$)#i', $requestPath)
-  || str_contains($requestPath, '/.git/')
-  || preg_match('#(^|/)setup-token\.txt$#', $requestPath)
-  || $requestPath === '/tests.php'
-  || str_starts_with($requestPath, '/uploads/')
-) {
+$requestPath = parse_url($requestUri, PHP_URL_PATH) ?? '';
+if (isSensitiveRequestPath($requestPath)) {
   http_response_code(403);
   exit;
 }
@@ -2957,6 +3013,8 @@ function apiUploadAttachment(): void
   }
 
   $projectId = $row['project_id'];
+  if (!is_dir(UPLOAD_DIR)) mkdir(UPLOAD_DIR, 0755, true);
+  writeProtectiveFiles(UPLOAD_DIR);
   $dir = UPLOAD_DIR . "/$projectId/$cardId";
   if (!is_dir($dir)) mkdir($dir, 0755, true);
 

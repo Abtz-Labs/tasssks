@@ -1797,6 +1797,20 @@ $sensitiveFiles = [
   '.server.pid',
   'app.log',
   'app.pid',
+  // Subdirectory installs and suffix variants (matched by basename)
+  'sub/tests.php',
+  'tasssks/tests.php',
+  'sub/tasssks.sqlite',
+  'sub/tasssks.sqlite-wal',
+  'sub/custom.sqlite3',
+  '.env.local',
+  'sub/.env.production',
+  'index.php~',
+  'sub/index.php.orig',
+  'sub/index.php.swp',
+  'sub/index.php.bak',
+  'sub/.server.log',
+  'sub/uploads/secret.txt',
 ];
 foreach ($sensitiveFiles as $f) {
   $ch = curl_init();
@@ -1834,6 +1848,75 @@ assert_true(
   '.htaccess denies log/pid and .server.* files'
 );
 
+// Protective files + DB permissions: upload dir gets a deny-all .htaccess
+// and an index.html; the DB (which holds plaintext secrets) is 0600.
+assert_true(file_exists($TEST_UPLOAD_DIR . '/.htaccess'), 'upload dir has protective .htaccess');
+assert_true(str_contains(file_get_contents($TEST_UPLOAD_DIR . '/.htaccess'), 'Require all denied'), 'upload .htaccess denies all');
+assert_true(file_exists($TEST_UPLOAD_DIR . '/index.html'), 'upload dir has protective index.html');
+clearstatcache();
+assert_eq(0600, fileperms($TEST_DB) & 0777, 'database file permissions are 0600');
+assert_true(!file_exists($TEST_DB . '-wal') || (fileperms($TEST_DB . '-wal') & 0777) === 0600, 'WAL sidecar permissions are 0600 when present');
+assert_true(!file_exists($TEST_DB . '-shm') || (fileperms($TEST_DB . '-shm') & 0777) === 0600, 'SHM sidecar permissions are 0600 when present');
+
+// A separate DB directory (custom name, outside the app dir) and a
+// not-yet-existing upload directory get the same protection on first use.
+$protectDir = sys_get_temp_dir() . '/tasssks_test_protect_' . getmypid();
+@mkdir($protectDir, 0755, true);
+$protectDb = $protectDir . '/datafile';
+$protectUploads = $protectDir . '/up';
+$protectPort = 0;
+for ($p = $TEST_PORT + 3; $p < $TEST_PORT + 20; $p++) {
+  $probe = @fsockopen('localhost', $p);
+  if (!$probe) {
+    $protectPort = $p;
+    break;
+  }
+  fclose($probe);
+}
+$protectProc = proc_open(
+  sprintf(
+    'TASSSKS_DB_FILE=%s TASSSKS_UPLOAD_DIR=%s php -S localhost:%d -t %s %s/index.php',
+    escapeshellarg($protectDb),
+    escapeshellarg($protectUploads),
+    $protectPort,
+    escapeshellarg(__DIR__),
+    escapeshellarg(__DIR__)
+  ),
+  [['file', '/dev/null', 'r'], ['file', '/dev/null', 'w'], ['file', '/dev/null', 'w']],
+  $protectPipes
+);
+$protectReady = false;
+for ($i = 0; $i < 50; $i++) {
+  $sock = @fsockopen('localhost', $protectPort, $errno, $errstr, 0.1);
+  if ($sock) {
+    fclose($sock);
+    $protectReady = true;
+    break;
+  }
+  usleep(100_000);
+}
+assert_true($protectReady, 'protective-files test server started');
+$ch = curl_init("http://localhost:$protectPort/?action=auth_status");
+curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+curl_exec($ch);
+curl_close($ch);
+stopServerProcess($protectProc, $protectPort);
+clearstatcache();
+assert_true(file_exists($protectDir . '/.htaccess'), 'separate DB dir has protective .htaccess');
+assert_true(str_contains(file_get_contents($protectDir . '/.htaccess'), 'Require all denied'), 'DB dir .htaccess denies all');
+assert_true(file_exists($protectDir . '/index.html'), 'separate DB dir has protective index.html');
+assert_true(file_exists($protectUploads . '/.htaccess'), 'created upload dir has protective .htaccess');
+assert_true(file_exists($protectUploads . '/index.html'), 'created upload dir has protective index.html');
+assert_eq(0600, fileperms($protectDb) & 0777, 'custom-named database file permissions are 0600');
+$protectFiles = new RecursiveIteratorIterator(
+  new RecursiveDirectoryIterator($protectDir, RecursiveDirectoryIterator::SKIP_DOTS),
+  RecursiveIteratorIterator::CHILD_FIRST
+);
+foreach ($protectFiles as $file) {
+  $file->isDir() ? rmdir($file->getRealPath()) : unlink($file->getRealPath());
+}
+rmdir($protectDir);
+
 // tests.php itself must refuse to run over HTTP even when served directly
 // (no index.php router in front of it).
 $directPort = 0;
@@ -1865,8 +1948,7 @@ curl_setopt_array($ch, [CURLOPT_URL => "http://localhost:$directPort/tests.php",
 $directBody = $directReady ? curl_exec($ch) : '';
 $directCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
 curl_close($ch);
-proc_terminate($directProc);
-proc_close($directProc);
+stopServerProcess($directProc, $directPort);
 assert_eq(404, $directCode, 'tests.php blocked over HTTP without router');
 assert_true(!str_contains((string) $directBody, 'Tasssks Test Suite'), 'tests.php does not run over HTTP');
 
