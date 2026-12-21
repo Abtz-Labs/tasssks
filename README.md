@@ -100,7 +100,7 @@ The setup screen also asks for a **one-time setup token**. This proves you contr
 
 ### Projects
 
-Create projects from the sidebar. Each project has its own board with customizable columns. By default, new projects start with "To Do", "In Progress", and "Done".
+Create projects from the sidebar. Each project has its own board with customizable columns. By default, new projects start with "To Do", "In Progress", and "Done". The creator is the project owner; admins can access all projects, while members only see their own (see Team below).
 
 Add or rename columns from the project settings (gear icon in the board header).
 
@@ -135,7 +135,7 @@ The first column has no menu, because it cannot be deleted.
 
 ### Team
 
-Admins can invite team members from the Account menu (Team section). Members can create their own projects and collaborate on projects where they are added as owners. New members set their own password and save a recovery key on first login.
+Admins can invite team members from the Account menu (Team section). Admins can access every project. Members can create their own projects and can access only the projects they own (the ones they created, or projects where they are recorded as an owner) — they cannot list, read, or modify other members' projects. There is currently no screen for adding another owner to a project; to share a board with someone else, invite them as a guest (see Guests below), or make them an admin for full access. New members set their own password and save a recovery key on first login.
 
 ### Account Settings & Timezone
 
