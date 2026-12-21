@@ -150,6 +150,25 @@ function colorBold(string $s): string
   return "\033[1m" . $s . "\033[0m";
 }
 
+function stopServerProcess($proc, ?int $port = null): void
+{
+  if (is_resource($proc)) {
+    proc_terminate($proc);
+    proc_close($proc);
+  }
+  if ($port !== null) {
+    // PHP_CLI_SERVER_WORKERS forks workers that survive terminating the
+    // parent; stop every process still bound to this test port.
+    @exec('pkill -TERM -f ' . escapeshellarg('php -S localhost:' . $port) . ' 2>/dev/null');
+    for ($i = 0; $i < 20; $i++) {
+      $sock = @fsockopen('localhost', $port, $errno, $errstr, 0.1);
+      if (!$sock) break;
+      fclose($sock);
+      usleep(50_000);
+    }
+  }
+}
+
 function req(string $action, array $data = [], string $method = 'GET', string $csrf = '', string $cookie = ''): array
 {
   global $BASE, $cookieFile;
@@ -436,12 +455,13 @@ $racePdo = null;
 $r = $raceReq('auth_setup', ['name' => 'Late', 'email' => 'late@test.com', 'password' => 'admin123', 'setup_token' => $raceToken], 'POST');
 assert_eq(400, $r['status'], 'setup after concurrent winner rejected even with token');
 
-proc_terminate($raceProc);
-proc_close($raceProc);
+stopServerProcess($raceProc, $racePort);
 @unlink($raceDb);
 @unlink($raceDb . '-wal');
 @unlink($raceDb . '-shm');
 @unlink($raceDb . '-journal');
+@unlink($raceDir . '/.htaccess');
+@unlink($raceDir . '/index.html');
 @rmdir($raceDir);
 
 // ─── HEALTH ──────────────────────────────────────────────
